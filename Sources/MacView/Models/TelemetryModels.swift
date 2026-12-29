@@ -9,6 +9,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     case gpuAne = "GPU & Neural Engine"
     case memory = "Memory & Bandwidth"
     case thermals = "Thermals, Fans & Power"
+    case battery = "Battery"
     case mediaBuses = "Media, Buses & Audio"
     case disk = "Disk & Storage"
     case network = "Network"
@@ -25,6 +26,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .gpuAne:     return "sparkles.rectangle.stack"
         case .memory:     return "square.stack.3d.up"
         case .thermals:   return "thermometer.medium"
+        case .battery:    return "battery.100percent"
         case .mediaBuses: return "film.stack"
         case .disk:       return "internaldrive"
         case .network:    return "network"
@@ -33,24 +35,20 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         }
     }
 
-    var shortcutKey: Character {
-        switch self {
-        case .overview:   return "1"
-        case .cpu:        return "2"
-        case .hardware:   return "3"
-        case .gpuAne:     return "4"
-        case .memory:     return "5"
-        case .thermals:   return "6"
-        case .mediaBuses: return "7"
-        case .disk:       return "8"
-        case .network:    return "9"
-        case .kernel:     return "0"
-        case .processes:  return "-"
-        }
+    private static let shortcutOrder: [Character] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="]
+
+    static func visibleCases(hasBattery: Bool) -> [SidebarSection] {
+        allCases.filter { $0 != .battery || hasBattery }
     }
 
-    static func forShortcutKey(_ key: Character) -> SidebarSection? {
-        allCases.first { $0.shortcutKey == key }
+    static func shortcutKey(for section: SidebarSection, in sections: [SidebarSection]) -> Character? {
+        guard let idx = sections.firstIndex(of: section), idx < shortcutOrder.count else { return nil }
+        return shortcutOrder[idx]
+    }
+
+    static func forShortcutKey(_ key: Character, in sections: [SidebarSection]) -> SidebarSection? {
+        guard let idx = shortcutOrder.firstIndex(of: key), idx < sections.count else { return nil }
+        return sections[idx]
     }
 }
 
@@ -675,6 +673,136 @@ struct ThermalsAndFansMetrics: Codable {
     var cpuSchedulerLimitPercent: Int = 100
 }
 
+// MARK: - Battery & Charger Hardware Telemetry
+
+struct BatteryCellMetric: Identifiable, Codable {
+    var id: Int { bankIndex }
+    let bankIndex: Int
+    let voltageV: Double
+    let qmaxMah: Int
+    let presentDODPercent: Int
+    let weightedRaMOhm: Int
+    let cellCurrentMa: Int
+    let hasCellCurrent: Bool
+}
+
+struct BatteryMetrics: Codable {
+    var valid: Bool = false
+    var hasBattery: Bool = false
+    var externalConnected: Bool = false
+    var externalChargeCapable: Bool = false
+    var isCharging: Bool = false
+    var fullyCharged: Bool = false
+    var atCriticalLevel: Bool = false
+    var optimizedChargingEngaged: Bool = false
+
+    // Charge & Capacity
+    var chargePercent: Int = 0
+    var rawChargePercent: Double = 0
+    var currentCapacityMah: Int = 0
+    var maxCapacityMah: Int = 0
+    var nominalCapacityMah: Int = 0
+    var designCapacityMah: Int = 0
+    var healthPercent: Double = 0
+    var nominalHealthPercent: Double = 0
+    var nominalPackVoltageV: Double = 0
+    var currentEnergyWh: Double = 0
+    var maxEnergyWh: Double = 0
+    var designEnergyWh: Double = 0
+
+    // Time Estimates (-1 if unknown / calculating)
+    var timeRemainingMinutes: Int = -1
+    var avgTimeToEmptyMinutes: Int = -1
+    var avgTimeToFullMinutes: Int = -1
+
+    // Live Electrical & Power Flow
+    var voltageV: Double = 0
+    var amperageMa: Int = 0
+    var batteryPowerWatts: Double = 0
+    var systemPowerInWatts: Double = 0
+    var systemLoadWatts: Double = 0
+    var systemVoltageInV: Double = 0
+    var systemCurrentInMa: Double = 0
+    var adapterEfficiencyLossWatts: Double = 0
+    var hasPowerTelemetry: Bool = false
+
+    // Thermal
+    var temperatureC: Double = 0
+    var virtualTemperatureC: Double = 0
+    var lifetimeMinTempC: Double = 0
+    var lifetimeMaxTempC: Double = 0
+    var lifetimeAvgTempC: Double = 0
+
+    // Lifecycle & Gas Gauge Diagnostics
+    var cycleCount: Int = 0
+    var designCycleCount: Int = 1000
+    var permanentFailureStatus: Int = 0
+    var dailyMinSoc: Int = 0
+    var dailyMaxSoc: Int = 0
+    var hasDailySoc: Bool = false
+    var totalOperatingMinutes: UInt64 = 0
+    var lifetimeMinVoltageV: Double = 0
+    var lifetimeMaxVoltageV: Double = 0
+    var lifetimeMaxChargeMa: Int = 0
+    var lifetimeMaxDischargeMa: Int = 0
+    var dataFlashWriteCount: UInt32 = 0
+    var chemID: UInt32 = 0
+    var gaugeFWVersion: UInt32 = 0
+    var deviceName: String = ""
+    var serial: String = ""
+    var condition: String = "Normal"
+
+    // Power Adapter & Charger
+    var adapterConnected: Bool = false
+    var adapterIsWireless: Bool = false
+    var adapterWatts: Int = 0
+    var adapterVoltageV: Double = 0
+    var adapterCurrentMa: Int = 0
+    var adapterID: Int = 0
+    var adapterDescription: String = ""
+    var chargerVoltageV: Double = 0
+    var chargerCurrentMa: Int = 0
+    var pmuConfiguredMa: Int = 0
+    var pmuConfigurationMa: Int = 0
+    var notChargingReason: Int = 0
+    var slowChargingReason: Int = 0
+    var chargerInhibitReason: Int = 0
+    var timeThermallyLimitedSec: UInt32 = 0
+
+    // Per-Cell / Per-Bank Diagnostics
+    var cells: [BatteryCellMetric] = []
+    var cellVoltageDeltaMv: Double = 0
+
+    var effectiveHealthPercent: Double {
+        nominalHealthPercent > 0 ? nominalHealthPercent : healthPercent
+    }
+
+    var stateLabel: String {
+        if !hasBattery { return "AC Power" }
+        if isCharging { return "Charging" }
+        if fullyCharged && externalConnected { return "Fully Charged" }
+        if externalConnected { return optimizedChargingEngaged ? "On Hold (Optimized)" : "AC Power (Not Charging)" }
+        return "Discharging"
+    }
+
+    var shortBadge: String {
+        if !hasBattery { return "AC" }
+        if isCharging { return "CHARGING" }
+        if fullyCharged && externalConnected { return "FULL" }
+        if externalConnected { return "AC HOLD" }
+        return "BATTERY"
+    }
+
+    var cycleLifePercent: Double {
+        guard designCycleCount > 0 else { return 0 }
+        return min(100.0, (Double(cycleCount) * 100.0) / Double(designCycleCount))
+    }
+
+    var operatingHours: Double {
+        Double(totalOperatingMinutes) / 60.0
+    }
+}
+
 // MARK: - Media Engines, Display, Buses & Audio
 
 struct AudioDeviceMetric: Identifiable, Codable {
@@ -858,6 +986,12 @@ struct HistoryPoint: Identifiable {
     let smcMemVRWatts: Double
     let cpuMaxTempC: Double
     let gpuTempC: Double
+    let batteryChargeWatts: Double
+    let batteryDischargeWatts: Double
+    let batterySystemInWatts: Double
+    let batterySystemLoadWatts: Double
+    let batteryTempC: Double
+    let batteryVoltageV: Double
     let totalIRQPerSec: Double
     let contextSwitchesPerSec: Double
     let mediaTotalGBs: Double
@@ -879,6 +1013,7 @@ struct ExportSnapshot: Codable {
     let gpu: GPUMetrics
     let ane: ANEMetrics
     let thermals: ThermalsAndFansMetrics
+    let battery: BatteryMetrics
     let mediaBuses: MediaBusAudioMetrics
     let kernel: KernelMetrics
     let power: PowerThermalMetrics

@@ -122,4 +122,29 @@ final class MacViewBridgeTests: XCTestCase {
         _ = mv_sample_coreaudio(&audio)
         print("CoreAudio valid=\(audio.valid) devices=\(audio.device_count) activeProcs=\(audio.active_proc_count)")
     }
+
+    func testBatteryTelemetryBridge() {
+        var batt = mv_battery_telemetry_t()
+        let ok = mv_sample_battery(&batt)
+        let cond = cStr(batt.condition)
+        XCTAssertFalse(cond.isEmpty)
+        if ok && batt.has_battery {
+            XCTAssertGreaterThanOrEqual(batt.charge_percent, 0)
+            XCTAssertLessThanOrEqual(batt.charge_percent, 100)
+            if batt.voltage_v > 0 {
+                XCTAssertGreaterThan(batt.voltage_v, 5.0)
+                XCTAssertLessThan(batt.voltage_v, 30.0)
+            }
+            if batt.temperature_c > 0 {
+                XCTAssertGreaterThan(batt.temperature_c, 0.0)
+                XCTAssertLessThan(batt.temperature_c, 90.0)
+            }
+            if batt.design_capacity_mah > 0 && batt.max_capacity_mah > 0 {
+                XCTAssertGreaterThan(batt.health_percent, 0.0)
+            }
+            print("Battery: \(batt.charge_percent)% | \(String(format: "%.2fV", batt.voltage_v)) | \(batt.amperage_ma)mA | \(String(format: "%+.2fW", batt.battery_power_watts)) | \(String(format: "%.1fC", batt.temperature_c)) | cycles=\(batt.cycle_count) | health=\(String(format: "%.1f%%", batt.nominal_health_percent > 0 ? batt.nominal_health_percent : batt.health_percent)) | cells=\(batt.cell_count) (dV=\(String(format: "%.0fmV", batt.cell_voltage_delta_mv))) | adapter=\(batt.adapter_watts)W (\(cStr(batt.adapter_description))) | gauge=\(cStr(batt.device_name))")
+        } else {
+            print("Battery: not present or restricted in test environment (ok=\(ok), condition=\(cond))")
+        }
+    }
 }

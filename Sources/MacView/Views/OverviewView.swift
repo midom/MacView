@@ -82,6 +82,18 @@ struct OverviewView: View {
                         badge: primaryInterfaceName
                     )
                     .onTapGesture { selectedSection = .network }
+
+                    if store.battery.hasBattery {
+                        MetricCard(
+                            title: "Battery",
+                            value: "\(store.battery.chargePercent)%",
+                            subtitle: overviewBatterySubtitle,
+                            icon: store.battery.isCharging ? "battery.100percent.bolt" : "battery.75percent",
+                            accent: store.battery.isCharging ? .green : (store.battery.chargePercent <= 20 ? .red : .green),
+                            badge: store.battery.shortBadge
+                        )
+                        .onTapGesture { selectedSection = .battery }
+                    }
                 }
 
                 // Live Charts 2x2 Grid
@@ -218,7 +230,19 @@ struct OverviewView: View {
                             }
 
                             KeyValueRow(label: "Thermal State", value: store.power.thermalState, valueColor: thermalColor)
-                            if store.power.hasBattery {
+                            if store.battery.hasBattery {
+                                KeyValueRow(
+                                    label: "Battery",
+                                    value: overviewBatteryRowValue,
+                                    valueColor: store.battery.isCharging ? .green : (store.battery.chargePercent <= 20 ? .red : .primary)
+                                )
+                                if store.battery.effectiveHealthPercent > 0 {
+                                    KeyValueRow(
+                                        label: "Battery Health",
+                                        value: String(format: "%.1f%% • %d cycles", store.battery.effectiveHealthPercent, store.battery.cycleCount)
+                                    )
+                                }
+                            } else if store.power.hasBattery {
                                 KeyValueRow(
                                     label: "Battery",
                                     value: "\(store.power.batteryPercent)% (\(store.power.onACPower ? (store.power.isCharging ? "Charging" : "AC") : "Battery"))"
@@ -396,5 +420,28 @@ struct OverviewView: View {
 
     private var topProcesses: [ProcessEntry] {
         Array(store.processes.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(7))
+    }
+
+    private var overviewBatterySubtitle: String {
+        let b = store.battery
+        var parts: [String] = []
+        if abs(b.batteryPowerWatts) >= 0.05 {
+            parts.append(Formatters.signedWatts(b.batteryPowerWatts))
+        }
+        if b.timeRemainingMinutes >= 0 && !b.fullyCharged {
+            parts.append(Formatters.durationMinutes(b.timeRemainingMinutes))
+        } else if b.effectiveHealthPercent > 0 {
+            parts.append(String(format: "Health %.0f%%", b.effectiveHealthPercent))
+        }
+        if b.temperatureC > 0 {
+            parts.append(String(format: "%.1f°C", b.temperatureC))
+        }
+        return parts.isEmpty ? b.stateLabel : parts.joined(separator: " • ")
+    }
+
+    private var overviewBatteryRowValue: String {
+        let b = store.battery
+        let pwr = abs(b.batteryPowerWatts) >= 0.05 ? " • \(Formatters.signedWatts(b.batteryPowerWatts))" : ""
+        return "\(b.chargePercent)% (\(b.stateLabel))\(pwr)"
     }
 }

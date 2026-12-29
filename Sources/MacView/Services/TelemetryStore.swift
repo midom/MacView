@@ -36,6 +36,7 @@ private struct SampleFrame: Sendable {
     let gpu: GPUMetrics
     let ane: ANEMetrics
     let thermals: ThermalsAndFansMetrics
+    let battery: BatteryMetrics
     let mediaBuses: MediaBusAudioMetrics
     let kernel: KernelMetrics
     let power: PowerThermalMetrics
@@ -67,6 +68,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
     private var cachedAudioProcs: [AudioProcessMetric] = []
     private var cachedNVMeSmart: [NVMeSmartMetric] = []
     private var cachedThermals = ThermalsAndFansMetrics()
+    private var cachedBattery = BatteryMetrics()
     private var cachedKernel = KernelMetrics()
     private var cachedProcEntries: [ProcessEntry] = []
     private var cachedTotalThreads: Int = 0
@@ -287,6 +289,10 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                 }
                 th.rails = railList
                 cachedThermals = th
+            }
+
+            if let bm = Self.sampleBatteryMetrics() {
+                cachedBattery = bm
             }
 
             var wf = mv_wifi_status_t()
@@ -1017,11 +1023,19 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
         }
 
         var newPower = PowerThermalMetrics()
-        newPower.hasBattery = pwrStatus.has_battery
-        newPower.isCharging = pwrStatus.is_charging
-        newPower.onACPower = pwrStatus.on_ac_power
-        newPower.batteryPercent = Int(pwrStatus.battery_percent)
-        newPower.timeRemainingMinutes = Int(pwrStatus.time_remaining_minutes)
+        if cachedBattery.valid && cachedBattery.hasBattery {
+            newPower.hasBattery = true
+            newPower.isCharging = cachedBattery.isCharging
+            newPower.onACPower = cachedBattery.externalConnected
+            newPower.batteryPercent = cachedBattery.chargePercent
+            newPower.timeRemainingMinutes = cachedBattery.timeRemainingMinutes
+        } else {
+            newPower.hasBattery = pwrStatus.has_battery
+            newPower.isCharging = pwrStatus.is_charging
+            newPower.onACPower = pwrStatus.on_ac_power
+            newPower.batteryPercent = Int(pwrStatus.battery_percent)
+            newPower.timeRemainingMinutes = Int(pwrStatus.time_remaining_minutes)
+        }
 
         let ts = ProcessInfo.processInfo.thermalState
         switch ts {
@@ -1222,6 +1236,12 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             smcMemVRWatts: cachedThermals.rails.first(where: { $0.key == "PMVR" })?.watts ?? 0,
             cpuMaxTempC: cachedThermals.cpuMaxTempC,
             gpuTempC: newGPU.tempCelsius > 0 ? newGPU.tempCelsius : cachedThermals.gpuMaxTempC,
+            batteryChargeWatts: max(0, cachedBattery.batteryPowerWatts),
+            batteryDischargeWatts: max(0, -cachedBattery.batteryPowerWatts),
+            batterySystemInWatts: cachedBattery.systemPowerInWatts,
+            batterySystemLoadWatts: cachedBattery.systemLoadWatts > 0 ? cachedBattery.systemLoadWatts : max(0, -cachedBattery.batteryPowerWatts),
+            batteryTempC: cachedBattery.temperatureC,
+            batteryVoltageV: cachedBattery.voltageV,
             totalIRQPerSec: newKernel.totalIRQPerSec,
             contextSwitchesPerSec: newKernel.contextSwitchesPerSec,
             mediaTotalGBs: newMedia.totalMediaBytesPerSec / 1e9,
@@ -1241,6 +1261,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             gpu: newGPU,
             ane: newANE,
             thermals: cachedThermals,
+            battery: cachedBattery,
             mediaBuses: newMedia,
             kernel: newKernel,
             power: newPower,
@@ -1248,6 +1269,109 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             processes: procEntries,
             historyPoint: point
         )
+    }
+
+    static func sampleBatteryMetrics() -> BatteryMetrics? {
+        var batt = mv_battery_telemetry_t()
+        guard mv_sample_battery(&batt) else { return nil }
+        var bm = BatteryMetrics()
+        bm.valid = batt.valid
+        bm.hasBattery = batt.has_battery
+        bm.externalConnected = batt.external_connected
+        bm.externalChargeCapable = batt.external_charge_capable
+        bm.isCharging = batt.is_charging
+        bm.fullyCharged = batt.fully_charged
+        bm.atCriticalLevel = batt.at_critical_level
+        bm.optimizedChargingEngaged = batt.optimized_charging_engaged
+
+        bm.chargePercent = Int(batt.charge_percent)
+        bm.rawChargePercent = batt.raw_charge_percent
+        bm.currentCapacityMah = Int(batt.current_capacity_mah)
+        bm.maxCapacityMah = Int(batt.max_capacity_mah)
+        bm.nominalCapacityMah = Int(batt.nominal_capacity_mah)
+        bm.designCapacityMah = Int(batt.design_capacity_mah)
+        bm.healthPercent = batt.health_percent
+        bm.nominalHealthPercent = batt.nominal_health_percent
+        bm.nominalPackVoltageV = batt.nominal_pack_voltage_v
+        bm.currentEnergyWh = batt.current_energy_wh
+        bm.maxEnergyWh = batt.max_energy_wh
+        bm.designEnergyWh = batt.design_energy_wh
+
+        bm.timeRemainingMinutes = Int(batt.time_remaining_minutes)
+        bm.avgTimeToEmptyMinutes = Int(batt.avg_time_to_empty_minutes)
+        bm.avgTimeToFullMinutes = Int(batt.avg_time_to_full_minutes)
+
+        bm.voltageV = batt.voltage_v
+        bm.amperageMa = Int(batt.amperage_ma)
+        bm.batteryPowerWatts = batt.battery_power_watts
+        bm.systemPowerInWatts = batt.system_power_in_watts
+        bm.systemLoadWatts = batt.system_load_watts
+        bm.systemVoltageInV = batt.system_voltage_in_v
+        bm.systemCurrentInMa = batt.system_current_in_ma
+        bm.adapterEfficiencyLossWatts = batt.adapter_efficiency_loss_watts
+        bm.hasPowerTelemetry = batt.has_power_telemetry
+
+        bm.temperatureC = batt.temperature_c
+        bm.virtualTemperatureC = batt.virtual_temperature_c
+        bm.lifetimeMinTempC = batt.lifetime_min_temp_c
+        bm.lifetimeMaxTempC = batt.lifetime_max_temp_c
+        bm.lifetimeAvgTempC = batt.lifetime_avg_temp_c
+
+        bm.cycleCount = Int(batt.cycle_count)
+        bm.designCycleCount = Int(batt.design_cycle_count)
+        bm.permanentFailureStatus = Int(batt.permanent_failure_status)
+        bm.dailyMinSoc = Int(batt.daily_min_soc)
+        bm.dailyMaxSoc = Int(batt.daily_max_soc)
+        bm.hasDailySoc = batt.has_daily_soc
+        bm.totalOperatingMinutes = batt.total_operating_minutes
+        bm.lifetimeMinVoltageV = batt.lifetime_min_voltage_v
+        bm.lifetimeMaxVoltageV = batt.lifetime_max_voltage_v
+        bm.lifetimeMaxChargeMa = Int(batt.lifetime_max_charge_ma)
+        bm.lifetimeMaxDischargeMa = Int(batt.lifetime_max_discharge_ma)
+        bm.dataFlashWriteCount = batt.data_flash_write_count
+        bm.chemID = batt.chem_id
+        bm.gaugeFWVersion = batt.gauge_fw_version
+        bm.deviceName = Self.cStr(batt.device_name)
+        bm.serial = Self.cStr(batt.serial)
+        bm.condition = Self.cStr(batt.condition)
+
+        bm.adapterConnected = batt.adapter_connected
+        bm.adapterIsWireless = batt.adapter_is_wireless
+        bm.adapterWatts = Int(batt.adapter_watts)
+        bm.adapterVoltageV = batt.adapter_voltage_v
+        bm.adapterCurrentMa = Int(batt.adapter_current_ma)
+        bm.adapterID = Int(batt.adapter_id)
+        bm.adapterDescription = Self.cStr(batt.adapter_description)
+        bm.chargerVoltageV = batt.charger_voltage_v
+        bm.chargerCurrentMa = Int(batt.charger_current_ma)
+        bm.pmuConfiguredMa = Int(batt.pmu_configured_ma)
+        bm.pmuConfigurationMa = Int(batt.pmu_configuration_ma)
+        bm.notChargingReason = Int(batt.not_charging_reason)
+        bm.slowChargingReason = Int(batt.slow_charging_reason)
+        bm.chargerInhibitReason = Int(batt.charger_inhibit_reason)
+        bm.timeThermallyLimitedSec = batt.time_thermally_limited_sec
+
+        var cellList: [BatteryCellMetric] = []
+        let cc = min(Int(batt.cell_count), Int(MV_MAX_BATTERY_CELLS))
+        withUnsafePointer(to: &batt.cells) { ptr in
+            ptr.withMemoryRebound(to: mv_battery_cell_t.self, capacity: Int(MV_MAX_BATTERY_CELLS)) { arr in
+                for i in 0..<cc {
+                    let c = arr[i]
+                    cellList.append(BatteryCellMetric(
+                        bankIndex: Int(c.bank_index),
+                        voltageV: c.voltage_v,
+                        qmaxMah: Int(c.qmax_mah),
+                        presentDODPercent: Int(c.present_dod_pct),
+                        weightedRaMOhm: Int(c.weighted_ra_mohm),
+                        cellCurrentMa: Int(c.cell_current_ma),
+                        hasCellCurrent: c.has_cell_current
+                    ))
+                }
+            }
+        }
+        bm.cells = cellList.sorted { $0.bankIndex < $1.bankIndex }
+        bm.cellVoltageDeltaMv = batt.cell_voltage_delta_mv
+        return bm
     }
 
     private static func rate(_ curr: UInt64, _ prev: UInt64, _ dt: Double) -> Double {
@@ -1273,6 +1397,7 @@ final class TelemetryStore: ObservableObject {
     @Published var gpu = GPUMetrics()
     @Published var ane = ANEMetrics()
     @Published var thermals = ThermalsAndFansMetrics()
+    @Published var battery = BatteryMetrics()
     @Published var mediaBuses = MediaBusAudioMetrics()
     @Published var kernel = KernelMetrics()
     @Published var power = PowerThermalMetrics()
@@ -1295,6 +1420,10 @@ final class TelemetryStore: ObservableObject {
     @Published var isEnablingPMU: Bool = false
 
     let maxHistory = 120
+    var visibleSections: [SidebarSection] {
+        SidebarSection.visibleCases(hasBattery: battery.hasBattery)
+    }
+
     private let sampleQueue = DispatchQueue(label: "com.macview.telemetry.sampler", qos: .userInitiated)
     private var timer: DispatchSourceTimer?
     private let pmuClient = PMUHelperClient()
@@ -1303,6 +1432,9 @@ final class TelemetryStore: ObservableObject {
     init() {
         let (info, levelNames) = Self.loadSystemInfo()
         self.hardware = info
+        if let initialBattery = BackgroundTelemetrySampler.sampleBatteryMetrics() {
+            self.battery = initialBattery
+        }
 
         if pmuClient.isDirectRoot {
             self.pmu.isRootDirect = true
@@ -1369,6 +1501,7 @@ final class TelemetryStore: ObservableObject {
             gpu: gpu,
             ane: ane,
             thermals: thermals,
+            battery: battery,
             mediaBuses: mediaBuses,
             kernel: kernel,
             power: power,
@@ -1394,6 +1527,7 @@ final class TelemetryStore: ObservableObject {
                 self.gpu = frame.gpu
                 self.ane = frame.ane
                 self.thermals = frame.thermals
+                self.battery = frame.battery
                 self.mediaBuses = frame.mediaBuses
                 self.kernel = frame.kernel
                 self.power = frame.power

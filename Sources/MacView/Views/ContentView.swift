@@ -11,7 +11,7 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
-                List(SidebarSection.allCases, selection: $selectedSection) { section in
+                List(store.visibleSections, selection: $selectedSection) { section in
                     Label {
                         HStack(spacing: 6) {
                             Text(section.rawValue)
@@ -19,17 +19,12 @@ struct ContentView: View {
                                 .lineLimit(1)
                             Spacer()
                             sidebarBadge(for: section)
-                            Text(String(section.shortcutKey))
-                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 14, height: 14)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3))
                         }
                     } icon: {
-                        Image(systemName: section.icon)
+                        Image(systemName: iconName(for: section))
                             .foregroundStyle(iconColor(for: section))
                     }
-                    .help("\(section.rawValue) (Press \(String(section.shortcutKey)) or ⌘\(String(section.shortcutKey)))")
+                    .help(section.rawValue)
                     .tag(section)
                 }
                 .listStyle(.sidebar)
@@ -79,6 +74,8 @@ struct ContentView: View {
                     MemoryView(store: store)
                 case .thermals:
                     ThermalsPowerView(store: store)
+                case .battery:
+                    BatteryView(store: store, selectedSection: $selectedSection)
                 case .mediaBuses:
                     MediaBusesAudioView(store: store)
                 case .disk:
@@ -148,6 +145,11 @@ struct ContentView: View {
         .onAppear {
             installKeyMonitor()
         }
+        .onChange(of: store.battery.hasBattery) { _, hasBattery in
+            if !hasBattery && selectedSection == .battery {
+                selectedSection = .overview
+            }
+        }
         .onDisappear {
             if let monitor = keyMonitor {
                 NSEvent.removeMonitor(monitor)
@@ -179,7 +181,7 @@ struct ContentView: View {
             guard let chars = event.charactersIgnoringModifiers,
                   chars.count == 1,
                   let ch = chars.first,
-                  let target = SidebarSection.forShortcutKey(ch) else {
+                  let target = SidebarSection.forShortcutKey(ch, in: store.visibleSections) else {
                 return event
             }
             selectedSection = target
@@ -188,7 +190,7 @@ struct ContentView: View {
     }
 
     private func stepTab(by delta: Int) {
-        let all = SidebarSection.allCases
+        let all = store.visibleSections
         guard let idx = all.firstIndex(of: selectedSection), !all.isEmpty else { return }
         let next = (idx + delta + all.count) % all.count
         selectedSection = all[next]
@@ -224,6 +226,17 @@ struct ContentView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(store.thermals.cpuMaxTempC >= 75 ? .red : .secondary)
                 .monospacedDigit()
+        case .battery:
+            if store.battery.hasBattery {
+                Text("\(store.battery.chargePercent)%")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(batteryAccentColor)
+                    .monospacedDigit()
+            } else {
+                Text("AC")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
         case .mediaBuses:
             Text(Formatters.rateBytes(store.mediaBuses.totalMediaBytesPerSec + store.mediaBuses.totalDisplayBytesPerSec))
                 .font(.system(size: 9))
@@ -252,6 +265,27 @@ struct ContentView: View {
         }
     }
 
+    private func iconName(for section: SidebarSection) -> String {
+        guard section == .battery else { return section.icon }
+        if !store.battery.hasBattery { return "powerplug.fill" }
+        if store.battery.isCharging { return "battery.100percent.bolt" }
+        switch store.battery.chargePercent {
+        case 88...100: return "battery.100percent"
+        case 63..<88:  return "battery.75percent"
+        case 38..<63:  return "battery.50percent"
+        case 13..<38:  return "battery.25percent"
+        default:       return "battery.0percent"
+        }
+    }
+
+    private var batteryAccentColor: Color {
+        if !store.battery.hasBattery { return .secondary }
+        if store.battery.isCharging { return .green }
+        if store.battery.chargePercent <= 15 { return .red }
+        if store.battery.chargePercent <= 30 { return .orange }
+        return .green
+    }
+
     private func iconColor(for section: SidebarSection) -> Color {
         switch section {
         case .overview:   return .accentColor
@@ -260,6 +294,7 @@ struct ContentView: View {
         case .gpuAne:     return .yellow
         case .memory:     return .purple
         case .thermals:   return .red
+        case .battery:    return batteryAccentColor
         case .mediaBuses: return .pink
         case .disk:       return .green
         case .network:    return .orange

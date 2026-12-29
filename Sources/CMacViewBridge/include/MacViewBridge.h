@@ -28,6 +28,7 @@ extern "C" {
 #define MV_MAX_CPU_STALL_CLUSTERS 8
 #define MV_MAX_AUDIO_DEVICES 16
 #define MV_MAX_AUDIO_PROCS 32
+#define MV_MAX_BATTERY_CELLS 8
 
 // ---------------------------------------------------------------------------
 // 1. System Topology & Hardware Info
@@ -739,6 +740,111 @@ typedef struct {
 } mv_coreaudio_snapshot_t;
 
 bool mv_sample_coreaudio(mv_coreaudio_snapshot_t *out_snap);
+
+// ---------------------------------------------------------------------------
+// 15. Battery & Charger Hardware Telemetry (AppleSmartBattery + IOPowerSources)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t bank_index;
+    double voltage_v;
+    uint32_t qmax_mah;
+    uint32_t present_dod_pct;
+    uint32_t weighted_ra_mohm;
+    int32_t cell_current_ma;
+    bool has_cell_current;
+} mv_battery_cell_t;
+
+typedef struct {
+    bool valid;
+    bool has_battery;
+    bool external_connected;
+    bool external_charge_capable;
+    bool is_charging;
+    bool fully_charged;
+    bool at_critical_level;
+    bool optimized_charging_engaged;
+
+    // Charge & Capacity
+    int32_t charge_percent;
+    double raw_charge_percent;
+    int32_t current_capacity_mah;
+    int32_t max_capacity_mah;
+    int32_t nominal_capacity_mah;
+    int32_t design_capacity_mah;
+    double health_percent;
+    double nominal_health_percent;
+    double nominal_pack_voltage_v;
+    double current_energy_wh;
+    double max_energy_wh;
+    double design_energy_wh;
+
+    // Time Estimates (-1 if unknown / calculating)
+    int32_t time_remaining_minutes;
+    int32_t avg_time_to_empty_minutes;
+    int32_t avg_time_to_full_minutes;
+
+    // Live Electrical & Power Flow
+    double voltage_v;
+    int32_t amperage_ma;
+    double battery_power_watts;
+    double system_power_in_watts;
+    double system_load_watts;
+    double system_voltage_in_v;
+    double system_current_in_ma;
+    double adapter_efficiency_loss_watts;
+    bool has_power_telemetry;
+
+    // Thermal
+    double temperature_c;
+    double virtual_temperature_c;
+    double lifetime_min_temp_c;
+    double lifetime_max_temp_c;
+    double lifetime_avg_temp_c;
+
+    // Lifecycle & Gas Gauge Diagnostics
+    int32_t cycle_count;
+    int32_t design_cycle_count;
+    int32_t permanent_failure_status;
+    int32_t daily_min_soc;
+    int32_t daily_max_soc;
+    bool has_daily_soc;
+    uint64_t total_operating_minutes;
+    double lifetime_min_voltage_v;
+    double lifetime_max_voltage_v;
+    int32_t lifetime_max_charge_ma;
+    int32_t lifetime_max_discharge_ma;
+    uint32_t data_flash_write_count;
+    uint32_t chem_id;
+    uint32_t gauge_fw_version;
+    char device_name[64];
+    char serial[64];
+    char condition[32];
+
+    // Power Adapter & Charger
+    bool adapter_connected;
+    bool adapter_is_wireless;
+    int32_t adapter_watts;
+    double adapter_voltage_v;
+    int32_t adapter_current_ma;
+    int32_t adapter_id;
+    char adapter_description[64];
+    double charger_voltage_v;
+    int32_t charger_current_ma;
+    int32_t pmu_configured_ma;
+    int32_t pmu_configuration_ma;
+    int32_t not_charging_reason;
+    int32_t slow_charging_reason;
+    int32_t charger_inhibit_reason;
+    uint32_t time_thermally_limited_sec;
+
+    // Per-Cell / Per-Bank Telemetry
+    uint32_t cell_count;
+    mv_battery_cell_t cells[MV_MAX_BATTERY_CELLS];
+    double cell_voltage_delta_mv;
+} mv_battery_telemetry_t;
+
+bool mv_sample_battery(mv_battery_telemetry_t *out_battery);
 
 #ifdef __cplusplus
 }

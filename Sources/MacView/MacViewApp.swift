@@ -43,11 +43,17 @@ struct MacViewApp: App {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .sidebar) {
                 Divider()
-                ForEach(SidebarSection.allCases) { section in
-                    Button(section.rawValue) {
-                        selectedSection = section
+                ForEach(store.visibleSections) { section in
+                    if let key = SidebarSection.shortcutKey(for: section, in: store.visibleSections) {
+                        Button(section.rawValue) {
+                            selectedSection = section
+                        }
+                        .keyboardShortcut(KeyEquivalent(key), modifiers: .command)
+                    } else {
+                        Button(section.rawValue) {
+                            selectedSection = section
+                        }
                     }
-                    .keyboardShortcut(KeyEquivalent(section.shortcutKey), modifiers: .command)
                 }
             }
         }
@@ -70,6 +76,15 @@ struct MacViewApp: App {
                 KeyValueRow(label: "Net", value: "↓\(Formatters.rateBytes(store.network.rxBytesPerSec)) ↑\(Formatters.rateBytes(store.network.txBytesPerSec))")
                 if store.power.hasPowerData {
                     KeyValueRow(label: "Power", value: Formatters.watts(store.power.packageWatts))
+                }
+                if store.battery.hasBattery {
+                    let b = store.battery
+                    let flow = abs(b.batteryPowerWatts) >= 0.05 ? " • \(Formatters.signedWatts(b.batteryPowerWatts))" : ""
+                    KeyValueRow(
+                        label: "Battery",
+                        value: "\(b.chargePercent)%\(flow)",
+                        valueColor: b.isCharging ? .green : (b.chargePercent <= 20 ? .red : .primary)
+                    )
                 }
                 Divider()
                 Button("Open MacView") {

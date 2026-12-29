@@ -67,6 +67,27 @@ enum Formatters {
         return String(format: "%.1f W", w)
     }
 
+    static func signedWatts(_ w: Double) -> String {
+        if abs(w) < 0.01 { return "0.00 W" }
+        return String(format: "%+.2f W", w)
+    }
+
+    static func durationMinutes(_ minutes: Int) -> String {
+        guard minutes >= 0 else { return "Calculating…" }
+        let h = minutes / 60
+        let m = minutes % 60
+        if h > 0 { return "\(h)h \(m)m" }
+        return "\(m)m"
+    }
+
+    static func milliamps(_ ma: Int, signed: Bool = true) -> String {
+        if abs(ma) >= 1000 {
+            let amps = Double(ma) / 1000.0
+            return signed ? String(format: "%+.2f A", amps) : String(format: "%.2f A", abs(amps))
+        }
+        return signed ? String(format: "%+d mA", ma) : "\(abs(ma)) mA"
+    }
+
     static func uptime(_ seconds: Double) -> String {
         let total = max(0, Int(seconds))
         let d = total / 86400
