@@ -46,3 +46,8 @@ macOS requires administrator privileges to program system-wide hardware PMU coun
    ```bash
    sudo build/MacView.app/Contents/MacOS/MacViewPMUHelper --once
    ```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
