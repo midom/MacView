@@ -72,13 +72,42 @@ struct NetworkView: View {
                         accent: store.network.wifi.connected ? .cyan : .gray
                     ) {
                         if store.network.wifi.connected {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 8) {
-                                wifiTile("Network / SSID", store.network.wifi.ssid.isEmpty ? "(Hidden / Redacted)" : store.network.wifi.ssid, color: .primary)
-                                wifiTile("PHY Link Rate", String(format: "%.0f Mbps", store.network.wifi.txRateMbps), color: .cyan)
-                                wifiTile("RSSI / Noise", "\(store.network.wifi.rssiDBm) / \(store.network.wifi.noiseDBm) dBm", color: store.network.wifi.rssiDBm > -65 ? .green : .orange)
-                                wifiTile("SNR", "\(store.network.wifi.snrDB) dB", color: store.network.wifi.snrDB >= 25 ? .green : .orange)
-                                wifiTile("Channel / Band", "Ch \(store.network.wifi.channel) • \(store.network.wifi.band)", color: .blue)
-                                wifiTile("Channel Width", "\(store.network.wifi.channelWidthMHz) MHz", color: .indigo)
+                            VStack(alignment: .leading, spacing: 10) {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 8) {
+                                    wifiTile("Network / SSID", store.network.wifi.ssid.isEmpty ? "(Hidden / Redacted)" : store.network.wifi.ssid, color: .primary)
+                                    wifiTile("PHY Link Rate", String(format: "%.0f Mbps", store.network.wifi.txRateMbps), color: .cyan)
+                                    wifiTile("RSSI / Noise", "\(store.network.wifi.rssiDBm) / \(store.network.wifi.noiseDBm) dBm", color: store.network.wifi.rssiDBm > -65 ? .green : .orange)
+                                    wifiTile("SNR", "\(store.network.wifi.snrDB) dB", color: store.network.wifi.snrDB >= 25 ? .green : .orange)
+                                    wifiTile("Channel / Band", "Ch \(store.network.wifi.channel) • \(store.network.wifi.band)", color: .blue)
+                                    wifiTile("Channel Width", "\(store.network.wifi.channelWidthMHz) MHz", color: .indigo)
+                                }
+
+                                if store.network.wifiAirtime.valid {
+                                    let wa = store.network.wifiAirtime
+                                    Divider()
+                                    HStack {
+                                        Text("Deep Wi-Fi Airtime & Contention (IOReport)")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        if !wa.linkQuality.isEmpty {
+                                            Text("LQM: \(wa.linkQuality)")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background((wa.linkQuality == "Good" ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                                                .foregroundStyle(wa.linkQuality == "Good" ? .green : .orange)
+                                        }
+                                    }
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 8) {
+                                        wifiTile("Channel Busy (CCA)", String(format: "%.1f%%", wa.ccaTotalPercent), color: wa.ccaTotalPercent > 50 ? .red : (wa.ccaTotalPercent > 25 ? .orange : .green))
+                                        wifiTile("OBSS / Interference", String(format: "%.1f%% / %.1f%%", wa.ccaOBSSPercent, wa.ccaInterferencePercent), color: wa.ccaOBSSPercent > 30 ? .orange : .secondary)
+                                        wifiTile("PHY Mode / MIMO", "\(wa.phyMode.isEmpty ? "Wi-Fi" : wa.phyMode)\(wa.nss > 0 ? " • \(wa.nss)×\(wa.nss)" : "")", color: .cyan)
+                                        wifiTile("Expected Peak Lat.", wa.expectedLatencyMs > 0 ? String(format: "%.0f ms", wa.expectedLatencyMs) : "—", color: wa.expectedLatencyMs > 100 ? .orange : .primary)
+                                        wifiTile("Link Open Ratio", String(format: "%.1f%%", wa.linkOpenPercent), color: .blue)
+                                        wifiTile("BT Coexistence", wa.btCoexEnabled ? "Active" : (wa.btCoexTDM ? "TDM Standby" : "Off"), color: wa.btCoexEnabled ? .orange : .secondary)
+                                    }
+                                }
                             }
                         } else {
                             Text("Wi-Fi radio is currently not associated with an access point.")

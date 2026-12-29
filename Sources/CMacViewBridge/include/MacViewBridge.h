@@ -28,6 +28,12 @@ extern "C" {
 #define MV_MAX_CPU_STALL_CLUSTERS 8
 #define MV_MAX_AUDIO_DEVICES 16
 #define MV_MAX_AUDIO_PROCS 32
+#define MV_MAX_DISPLAYS 8
+#define MV_MAX_USB_DEVICES 64
+#define MV_MAX_PCIE_DEVICES 48
+#define MV_MAX_SNAPSHOTS 32
+#define MV_MAX_PROC_THREADS 64
+#define MV_MAX_PROC_FDS 128
 #define MV_MAX_BATTERY_CELLS 8
 
 // ---------------------------------------------------------------------------
@@ -289,6 +295,29 @@ typedef struct {
 } mv_irq_stat_t;
 
 typedef struct {
+    char name[24];
+    double live_fps;
+    double scanout_bps;
+    double apl_avg;
+    bool active;
+} mv_display_pipe_t;
+
+typedef struct {
+    bool valid;
+    char link_quality[24];
+    char phy_mode[24];
+    int32_t nss;
+    double cca_total_pct;
+    double cca_ibss_pct;
+    double cca_obss_pct;
+    double cca_interference_pct;
+    double link_open_pct;
+    double expected_latency_ms;
+    bool bt_coex_enabled;
+    bool bt_coex_tdm;
+} mv_wifi_airtime_t;
+
+typedef struct {
     char group[48];
     char subgroup[48];
     char name[64];
@@ -395,6 +424,13 @@ typedef struct {
     // Hardware Interrupts (IOReport Interrupt Statistics by index)
     uint32_t irq_count;
     mv_irq_stat_t irqs[MV_MAX_IRQS];
+
+    // Per-Display Hardware Pipelines (DCP / DCPEXT0..3 FPS + PMP0 BWR Scanout BW)
+    uint32_t display_pipe_count;
+    mv_display_pipe_t display_pipes[MV_MAX_DISPLAYS];
+
+    // Deep Wi-Fi Radio Airtime & Contention (IOReport Interface en0/en1 + BT Coex)
+    mv_wifi_airtime_t wifi_airtime;
 
     // Energy / Power in Watts
     double cpu_watts;
@@ -845,6 +881,84 @@ typedef struct {
 } mv_battery_telemetry_t;
 
 bool mv_sample_battery(mv_battery_telemetry_t *out_battery);
+
+// ---------------------------------------------------------------------------
+// 16. Display Modes, USB / PCIe Device Topology & APFS Snapshots / Purgeable
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t display_id;
+    char name[96];
+    uint32_t pixel_width;
+    uint32_t pixel_height;
+    double max_refresh_hz;
+    bool is_builtin;
+    bool is_main;
+} mv_display_info_t;
+
+typedef struct {
+    char name[96];
+    char vendor[64];
+    char speed_label[32];
+    double speed_mbps;
+    uint32_t location_id;
+    uint32_t bus_power_ma;
+} mv_usb_device_t;
+
+typedef struct {
+    char name[64];
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint32_t link_gen;
+    uint32_t link_width;
+} mv_pcie_device_t;
+
+typedef struct {
+    uint64_t purgeable_bytes;
+    uint32_t snapshot_count;
+    char snapshots[MV_MAX_SNAPSHOTS][96];
+} mv_storage_extra_t;
+
+uint32_t mv_sample_displays(mv_display_info_t *out_displays, uint32_t max_count);
+uint32_t mv_sample_usb_devices(mv_usb_device_t *out_usb, uint32_t max_count);
+uint32_t mv_sample_pcie_devices(mv_pcie_device_t *out_pcie, uint32_t max_count);
+bool mv_sample_storage_extra(mv_storage_extra_t *out_extra);
+
+// ---------------------------------------------------------------------------
+// 17. Deep Per-Process Inspector (Args, Peak Mem, Write Amp, Threads, Open FDs)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t thread_id;
+    char name[64];
+    double cpu_usage_pct;
+    double user_time_ms;
+    double system_time_ms;
+    int32_t priority;
+    char run_state[16];
+} mv_process_thread_t;
+
+typedef struct {
+    int32_t fd;
+    char kind[16];
+    char path[256];
+} mv_process_fd_t;
+
+typedef struct {
+    bool valid;
+    int32_t pid;
+    char cmdline[1024];
+    uint64_t peak_memory_bytes;
+    uint64_t logical_writes_bytes;
+    uint64_t physical_writes_bytes;
+    uint64_t interrupt_wakeups;
+    uint32_t thread_count;
+    mv_process_thread_t threads[MV_MAX_PROC_THREADS];
+    uint32_t fd_count;
+    mv_process_fd_t fds[MV_MAX_PROC_FDS];
+} mv_process_detail_t;
+
+bool mv_inspect_process(int32_t pid, mv_process_detail_t *out_detail);
 
 #ifdef __cplusplus
 }

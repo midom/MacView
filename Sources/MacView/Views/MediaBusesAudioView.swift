@@ -117,41 +117,90 @@ struct MediaBusesAudioView: View {
                     }
 
                     SectionCard(
-                        title: "Display Scanout Pipelines",
-                        subtitle: "Continuous unified memory framebuffer scanout (DISPINT & DISPEXT)",
+                        title: "Display Scanout & ProMotion / VRR Pipelines",
+                        subtitle: "Live hardware refresh rate (DCP FPS), per-pipe BWR scanout bandwidth & HDR headroom",
                         icon: "display",
                         accent: .indigo
                     ) {
                         let tot = max(1_000_000.0, store.mediaBuses.totalDisplayBytesPerSec)
-                        VStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                KeyValueRow(
-                                    label: "Internal Display (DISPINT)",
-                                    value: Formatters.rateBytes(store.mediaBuses.displayInternalBytesPerSec),
-                                    valueColor: store.mediaBuses.displayInternalBytesPerSec > 1024 ? .indigo : .secondary
-                                )
-                                GaugeBar(fraction: store.mediaBuses.displayInternalBytesPerSec / tot, color: .indigo, height: 7)
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !store.mediaBuses.displays.isEmpty {
+                                ForEach(store.mediaBuses.displays) { d in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(d.name)
+                                                .font(.system(size: 12, weight: .bold))
+                                            if d.isMain {
+                                                Text("MAIN")
+                                                    .font(.system(size: 8, weight: .bold))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.indigo.opacity(0.16), in: Capsule())
+                                                    .foregroundStyle(.indigo)
+                                            }
+                                            Spacer()
+                                            Text("\(d.pixelWidth)×\(d.pixelHeight) @ \(String(format: "%.0f Hz", d.maxRefreshHz))")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(.indigo)
+                                                .monospacedDigit()
+                                        }
+                                        HStack(spacing: 12) {
+                                            Text(String(format: "Scale %.0fx", d.backingScale))
+                                            Text(String(format: "HDR Headroom %.2fx (Max %.1fx)", d.hdrHeadroom, d.maxPotentialHDR))
+                                        }
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                    }
+                                    .padding(8)
+                                    .background(Color.indigo.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                                }
                             }
 
-                            VStack(alignment: .leading, spacing: 5) {
+                            if !store.mediaBuses.displayPipes.isEmpty {
+                                ForEach(store.mediaBuses.displayPipes) { pipe in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(pipe.name)
+                                                .font(.system(size: 11, weight: .semibold))
+                                            Spacer()
+                                            if pipe.liveFPS > 0.5 {
+                                                Text(String(format: "%.1f FPS", pipe.liveFPS))
+                                                    .font(.system(size: 11, weight: .bold))
+                                                    .foregroundStyle(.green)
+                                                    .monospacedDigit()
+                                            }
+                                            Text(Formatters.rateBytes(pipe.scanoutBytesPerSec))
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(.blue)
+                                                .monospacedDigit()
+                                            if pipe.aplAvg > 0 {
+                                                Text(String(format: "APL %.0f", pipe.aplAvg))
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(.secondary)
+                                                    .monospacedDigit()
+                                            }
+                                        }
+                                        GaugeBar(fraction: pipe.scanoutBytesPerSec / tot, color: .indigo, height: 5)
+                                    }
+                                }
+                            } else {
+                                KeyValueRow(
+                                    label: "Internal Display (DISPINT)",
+                                    value: Formatters.rateBytes(store.mediaBuses.displayInternalBytesPerSec)
+                                )
                                 KeyValueRow(
                                     label: "External Displays (DISPEXT0–3)",
-                                    value: Formatters.rateBytes(store.mediaBuses.displayExternalBytesPerSec),
-                                    valueColor: store.mediaBuses.displayExternalBytesPerSec > 1024 ? .blue : .secondary
+                                    value: Formatters.rateBytes(store.mediaBuses.displayExternalBytesPerSec)
                                 )
-                                GaugeBar(fraction: store.mediaBuses.displayExternalBytesPerSec / tot, color: .blue, height: 7)
                             }
 
                             Divider()
-
                             KeyValueRow(
                                 label: "Total Display Scanout Bandwidth",
                                 value: Formatters.rateBytes(store.mediaBuses.totalDisplayBytesPerSec),
                                 valueColor: .primary
                             )
-                            Text("Even at desktop idle, high-refresh ProMotion / 5K–6K displays continuously read framebuffers from unified memory through the display engines.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -362,6 +411,78 @@ struct MediaBusesAudioView: View {
                                 .font(.system(size: 11))
                                 .monospacedDigit()
                                 .padding(.vertical, 3)
+                            }
+                        }
+                    }
+                }
+
+                // Connected USB & PCIe Hardware Topology
+                if !store.mediaBuses.usbDevices.isEmpty || !store.mediaBuses.pcieDevices.isEmpty {
+                    HStack(alignment: .top, spacing: 12) {
+                        if !store.mediaBuses.usbDevices.isEmpty {
+                            SectionCard(
+                                title: "Connected USB / USB4 Devices",
+                                subtitle: "\(store.mediaBuses.usbDevices.count) live IOKit IOUSBHostDevice endpoints & negotiated link speeds",
+                                icon: "cable.connector",
+                                accent: .cyan
+                            ) {
+                                VStack(spacing: 4) {
+                                    HStack {
+                                        Text("Device").frame(maxWidth: .infinity, alignment: .leading)
+                                        Text("Vendor").frame(width: 110, alignment: .leading)
+                                        Text("Negotiated Link").frame(width: 125, alignment: .trailing)
+                                    }
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    Divider()
+                                    ForEach(store.mediaBuses.usbDevices.prefix(16)) { u in
+                                        HStack {
+                                            Text(u.name).fontWeight(.medium).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                            Text(u.vendor.isEmpty ? "—" : u.vendor).foregroundStyle(.secondary).lineLimit(1).frame(width: 110, alignment: .leading)
+                                            Text(u.speedLabel)
+                                                .foregroundStyle(u.speedMbps >= 5000 ? .cyan : .secondary)
+                                                .frame(width: 125, alignment: .trailing)
+                                        }
+                                        .font(.system(size: 11))
+                                        .monospacedDigit()
+                                        .padding(.vertical, 2)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !store.mediaBuses.pcieDevices.isEmpty {
+                            SectionCard(
+                                title: "PCIe & Thunderbolt Fabric Devices",
+                                subtitle: "\(store.mediaBuses.pcieDevices.count) active IOPCIDevice endpoints",
+                                icon: "cpu",
+                                accent: .blue
+                            ) {
+                                VStack(spacing: 4) {
+                                    HStack {
+                                        Text("Controller / Device").frame(maxWidth: .infinity, alignment: .leading)
+                                        Text("Vendor:Device").frame(width: 96, alignment: .trailing)
+                                        Text("Link").frame(width: 72, alignment: .trailing)
+                                    }
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    Divider()
+                                    ForEach(store.mediaBuses.pcieDevices.prefix(16)) { p in
+                                        HStack {
+                                            Text(p.name).fontWeight(.medium).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                            Text(String(format: "%04x:%04x", p.vendorID, p.deviceID))
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 96, alignment: .trailing)
+                                            Text(p.linkGen > 0 ? "Gen\(p.linkGen)\(p.linkWidth > 0 ? " x\(p.linkWidth)" : "")" : "SoC")
+                                                .foregroundStyle(p.linkGen > 0 ? .blue : .secondary)
+                                                .frame(width: 72, alignment: .trailing)
+                                        }
+                                        .font(.system(size: 11))
+                                        .monospacedDigit()
+                                        .padding(.vertical, 2)
+                                    }
+                                }
                             }
                         }
                     }

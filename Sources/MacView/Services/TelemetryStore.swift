@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import AppKit
 import Darwin
 import CMacViewBridge
 
@@ -67,6 +68,11 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
     private var cachedAudioDevices: [AudioDeviceMetric] = []
     private var cachedAudioProcs: [AudioProcessMetric] = []
     private var cachedNVMeSmart: [NVMeSmartMetric] = []
+    private var cachedPurgeableBytes: UInt64 = 0
+    private var cachedAPFSSnapshots: [String] = []
+    private var cachedDisplays: [ConnectedDisplayMetric] = []
+    private var cachedUSBDevices: [USBDeviceMetric] = []
+    private var cachedPCIeDevices: [PCIeDeviceMetric] = []
     private var cachedThermals = ThermalsAndFansMetrics()
     private var cachedBattery = BatteryMetrics()
     private var cachedKernel = KernelMetrics()
@@ -413,6 +419,69 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                 ))
             }
             cachedNVMeSmart = smList
+
+            var stExtra = mv_storage_extra_t()
+            if mv_sample_storage_extra(&stExtra) {
+                cachedPurgeableBytes = stExtra.purgeable_bytes
+                var snaps: [String] = []
+                let sc = min(Int(stExtra.snapshot_count), Int(MV_MAX_SNAPSHOTS))
+                withUnsafeBytes(of: &stExtra.snapshots) { raw in
+                    for i in 0..<sc {
+                        let off = i * 96
+                        if off + 96 <= raw.count {
+                            let slice = raw.baseAddress!.advanced(by: off).assumingMemoryBound(to: CChar.self)
+                            let s = String(cString: slice)
+                            if !s.isEmpty { snaps.append(s) }
+                        }
+                    }
+                }
+                cachedAPFSSnapshots = snaps
+            }
+
+            var rawDisp = [mv_display_info_t](repeating: mv_display_info_t(), count: Int(MV_MAX_DISPLAYS))
+            let nDisp = Int(mv_sample_displays(&rawDisp, UInt32(MV_MAX_DISPLAYS)))
+            cachedDisplays = (0..<nDisp).map { i in
+                let d = rawDisp[i]
+                return ConnectedDisplayMetric(
+                    displayID: d.display_id,
+                    name: Self.cStr(d.name),
+                    pixelWidth: Int(d.pixel_width),
+                    pixelHeight: Int(d.pixel_height),
+                    backingScale: 2.0,
+                    maxRefreshHz: d.max_refresh_hz,
+                    hdrHeadroom: 1.0,
+                    maxPotentialHDR: 1.0,
+                    isBuiltin: d.is_builtin,
+                    isMain: d.is_main
+                )
+            }
+
+            var rawUSB = [mv_usb_device_t](repeating: mv_usb_device_t(), count: Int(MV_MAX_USB_DEVICES))
+            let nUSB = Int(mv_sample_usb_devices(&rawUSB, UInt32(MV_MAX_USB_DEVICES)))
+            cachedUSBDevices = (0..<nUSB).map { i in
+                let u = rawUSB[i]
+                return USBDeviceMetric(
+                    name: Self.cStr(u.name),
+                    vendor: Self.cStr(u.vendor),
+                    speedLabel: Self.cStr(u.speed_label),
+                    speedMbps: u.speed_mbps,
+                    locationID: u.location_id,
+                    busPowerMa: Int(u.bus_power_ma)
+                )
+            }.sorted { $0.speedMbps > $1.speedMbps }
+
+            var rawPCIe = [mv_pcie_device_t](repeating: mv_pcie_device_t(), count: Int(MV_MAX_PCIE_DEVICES))
+            let nPCIe = Int(mv_sample_pcie_devices(&rawPCIe, UInt32(MV_MAX_PCIE_DEVICES)))
+            cachedPCIeDevices = (0..<nPCIe).map { i in
+                let p = rawPCIe[i]
+                return PCIeDeviceMetric(
+                    name: Self.cStr(p.name),
+                    vendorID: p.vendor_id,
+                    deviceID: p.device_id,
+                    linkGen: Int(p.link_gen),
+                    linkWidth: Int(p.link_width)
+                )
+            }
         }
 
         var newCPU = CPUMetrics()
@@ -786,6 +855,8 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
         }
         newDisk.volumes = cachedVolumes
         newDisk.nvmeSmart = cachedNVMeSmart
+        newDisk.purgeableBytes = cachedPurgeableBytes
+        newDisk.apfsSnapshots = cachedAPFSSnapshots
 
         // Build Network Metrics
         var newNet = NetworkMetrics()
@@ -851,6 +922,23 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             newNet.totalRxBytes = totRxBytes
             newNet.totalTxBytes = totTxBytes
             newNet.wifi = cachedWiFi
+        if hasIOR && iorSnap.wifi_airtime.valid {
+            let wa = iorSnap.wifi_airtime
+            newNet.wifiAirtime = WiFiAirtimeMetric(
+                valid: true,
+                linkQuality: Self.cStr(wa.link_quality),
+                phyMode: Self.cStr(wa.phy_mode),
+                nss: Int(wa.nss),
+                ccaTotalPercent: wa.cca_total_pct,
+                ccaIBSSPercent: wa.cca_ibss_pct,
+                ccaOBSSPercent: wa.cca_obss_pct,
+                ccaInterferencePercent: wa.cca_interference_pct,
+                linkOpenPercent: wa.link_open_pct,
+                expectedLatencyMs: wa.expected_latency_ms,
+                btCoexEnabled: wa.bt_coex_enabled,
+                btCoexTDM: wa.bt_coex_tdm
+            )
+        }
             newNet.topProcesses = cachedNetProcs
             newNet.sockets = cachedSockets
 
@@ -987,7 +1075,30 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             newMedia.audioInputDMAMargin = iorSnap.audio_input_dma_margin
             newMedia.audioOutputDMAMargin = iorSnap.audio_output_dma_margin
             newMedia.audioXRunsDelta = iorSnap.audio_xruns_delta
+
+            if iorSnap.display_pipe_count > 0 {
+                var pipes: [DisplayPipeMetric] = []
+                let dpc = min(Int(iorSnap.display_pipe_count), Int(MV_MAX_DISPLAYS))
+                withUnsafePointer(to: &iorSnap.display_pipes) { ptr in
+                    ptr.withMemoryRebound(to: mv_display_pipe_t.self, capacity: Int(MV_MAX_DISPLAYS)) { arr in
+                        for i in 0..<dpc {
+                            let dp = arr[i]
+                            pipes.append(DisplayPipeMetric(
+                                name: Self.cStr(dp.name),
+                                liveFPS: dp.live_fps,
+                                scanoutBytesPerSec: dp.scanout_bps,
+                                aplAvg: dp.apl_avg,
+                                active: dp.active
+                            ))
+                        }
+                    }
+                }
+                newMedia.displayPipes = pipes
+            }
         }
+        newMedia.displays = cachedDisplays
+        newMedia.usbDevices = cachedUSBDevices
+        newMedia.pcieDevices = cachedPCIeDevices
         newMedia.audioDevices = cachedAudioDevices
         newMedia.activeAudioProcesses = cachedAudioProcs
         if !cachedAudioDevices.isEmpty {
@@ -1404,6 +1515,53 @@ final class TelemetryStore: ObservableObject {
     @Published var pmu = HardwarePMUMetrics()
     @Published var processes: [ProcessEntry] = []
     @Published var history: [HistoryPoint] = []
+    @Published var anomalies: [AnomalyEvent] = []
+
+    // Session Recording
+    @Published var isRecording: Bool = false
+    @Published var recordedPoints: [HistoryPoint] = []
+    @Published var recordingStartDate: Date? = nil
+
+    // Customizable Menu Bar Preferences
+    @Published var showMenuCPU: Bool = UserDefaults.standard.object(forKey: "mv.menu.cpu") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showMenuCPU, forKey: "mv.menu.cpu") }
+    }
+    @Published var showMenuGPU: Bool = UserDefaults.standard.object(forKey: "mv.menu.gpu") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showMenuGPU, forKey: "mv.menu.gpu") }
+    }
+    @Published var showMenuPower: Bool = UserDefaults.standard.object(forKey: "mv.menu.power") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showMenuPower, forKey: "mv.menu.power") }
+    }
+    @Published var showMenuTemp: Bool = UserDefaults.standard.object(forKey: "mv.menu.temp") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showMenuTemp, forKey: "mv.menu.temp") }
+    }
+    @Published var showMenuMemBW: Bool = UserDefaults.standard.object(forKey: "mv.menu.membw") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showMenuMemBW, forKey: "mv.menu.membw") }
+    }
+    @Published var showMenuNet: Bool = UserDefaults.standard.object(forKey: "mv.menu.net") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showMenuNet, forKey: "mv.menu.net") }
+    }
+
+    var menuBarLabelText: String {
+        var parts: [String] = []
+        if showMenuCPU { parts.append(String(format: "%.0f%%", cpu.totalPercent)) }
+        if showMenuGPU { parts.append(String(format: "G%.0f%%", gpu.deviceUtilizationPercent)) }
+        if showMenuPower && power.hasPowerData { parts.append(String(format: "%.0fW", power.packageWatts)) }
+        if showMenuTemp && thermals.cpuMaxTempC > 0 { parts.append(String(format: "%.0f°", thermals.cpuMaxTempC)) }
+        if showMenuMemBW && memory.effectiveBandwidthBytesPerSec > 0 {
+            parts.append(String(format: "%.0fGB/s", memory.effectiveBandwidthBytesPerSec / 1e9))
+        }
+        if showMenuNet {
+            parts.append("↓\(Formatters.rateBytes(network.rxBytesPerSec))")
+        }
+        return parts.isEmpty ? String(format: "%.0f%%", cpu.totalPercent) : parts.joined(separator: " · ")
+    }
+
+    var anomalyDates: [Date] {
+        anomalies.map(\.timestamp)
+    }
+
+    private var lastAnomalyTime: [String: Date] = [:]
 
     @Published var sampleInterval: Double = 1.0 {
         didSet {
@@ -1490,6 +1648,163 @@ final class TelemetryStore: ObservableObject {
         return kill(pid, sig) == 0
     }
 
+    func inspectProcess(pid: Int32) -> ProcessDetailInfo? {
+        var raw = mv_process_detail_t()
+        guard mv_inspect_process(pid, &raw), raw.valid else { return nil }
+
+        var thList: [ProcessThreadMetric] = []
+        let tc = min(Int(raw.thread_count), Int(MV_MAX_PROC_THREADS))
+        withUnsafePointer(to: &raw.threads) { ptr in
+            ptr.withMemoryRebound(to: mv_process_thread_t.self, capacity: Int(MV_MAX_PROC_THREADS)) { arr in
+                for i in 0..<tc {
+                    let t = arr[i]
+                    thList.append(ProcessThreadMetric(
+                        threadID: t.thread_id,
+                        name: Self.cStr(t.name),
+                        cpuUsagePercent: t.cpu_usage_pct,
+                        userTimeMs: t.user_time_ms,
+                        systemTimeMs: t.system_time_ms,
+                        priority: Int(t.priority),
+                        runState: Self.cStr(t.run_state)
+                    ))
+                }
+            }
+        }
+        thList.sort { $0.cpuUsagePercent > $1.cpuUsagePercent }
+
+        var fdList: [ProcessFDMetric] = []
+        let fc = min(Int(raw.fd_count), Int(MV_MAX_PROC_FDS))
+        withUnsafePointer(to: &raw.fds) { ptr in
+            ptr.withMemoryRebound(to: mv_process_fd_t.self, capacity: Int(MV_MAX_PROC_FDS)) { arr in
+                for i in 0..<fc {
+                    let f = arr[i]
+                    fdList.append(ProcessFDMetric(
+                        fd: Int(f.fd),
+                        kind: Self.cStr(f.kind),
+                        path: Self.cStr(f.path)
+                    ))
+                }
+            }
+        }
+
+        return ProcessDetailInfo(
+            pid: raw.pid,
+            cmdline: Self.cStr(raw.cmdline),
+            peakMemoryBytes: raw.peak_memory_bytes,
+            logicalWritesBytes: raw.logical_writes_bytes,
+            physicalWritesBytes: raw.physical_writes_bytes,
+            interruptWakeups: raw.interrupt_wakeups,
+            threads: thList,
+            openFDs: fdList
+        )
+    }
+
+    func toggleRecording() {
+        if isRecording {
+            isRecording = false
+        } else {
+            recordedPoints = []
+            recordingStartDate = Date()
+            isRecording = true
+        }
+    }
+
+    func clearRecording() {
+        isRecording = false
+        recordedPoints = []
+        recordingStartDate = nil
+    }
+
+    func clearAnomalies() {
+        anomalies = []
+    }
+
+    func buildRecordingCSV() -> String {
+        let iso = ISO8601DateFormatter()
+        var lines = ["timestamp,cpu_total_pct,cpu_user_pct,cpu_sys_pct,gpu_pct,mem_used_pct,dram_bw_gbs,disk_read_mbs,disk_write_mbs,net_rx_mbs,net_tx_mbs,package_watts,cpu_max_temp_c,gpu_temp_c,ipc,l1d_hit_pct,irq_per_sec,csw_per_sec"]
+        let pts = recordedPoints.isEmpty ? history : recordedPoints
+        for p in pts {
+            lines.append(String(
+                format: "%@,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.3f,%.2f,%.1f,%.1f",
+                iso.string(from: p.timestamp), p.cpuTotal, p.cpuUser, p.cpuSystem, p.gpuPercent,
+                p.memoryUsedPercent, p.memoryBandwidthGBs, p.diskReadMBs, p.diskWriteMBs,
+                p.netRxMBs, p.netTxMBs, p.packageWatts, p.cpuMaxTempC, p.gpuTempC,
+                p.ipc, p.l1dHitRate, p.totalIRQPerSec, p.contextSwitchesPerSec
+            ))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    func buildPerfettoTraceJSON() -> Data? {
+        let pts = recordedPoints.isEmpty ? history : recordedPoints
+        guard let t0 = pts.first?.timestamp.timeIntervalSince1970 else { return nil }
+        var events: [[String: Any]] = []
+        events.reserveCapacity(pts.count * 7)
+        for p in pts {
+            let tsUs = Int64((p.timestamp.timeIntervalSince1970 - t0) * 1_000_000.0)
+            events.append(["name": "CPU %", "ph": "C", "ts": tsUs, "pid": 1, "args": ["User": p.cpuUser, "System": p.cpuSystem]])
+            events.append(["name": "GPU %", "ph": "C", "ts": tsUs, "pid": 1, "args": ["Device": p.gpuPercent, "Renderer": p.gpuRendererPercent]])
+            events.append(["name": "DRAM BW (GB/s)", "ph": "C", "ts": tsUs, "pid": 1, "args": ["Read": p.dramReadGBs, "Write": p.dramWriteGBs]])
+            events.append(["name": "Power (W)", "ph": "C", "ts": tsUs, "pid": 1, "args": ["System": p.packageWatts, "SoC": p.smcComputeWatts]])
+            events.append(["name": "Temperature (C)", "ph": "C", "ts": tsUs, "pid": 1, "args": ["CPU": p.cpuMaxTempC, "GPU": p.gpuTempC]])
+            events.append(["name": "Hardware IPC", "ph": "C", "ts": tsUs, "pid": 1, "args": ["IPC": p.ipc]])
+            events.append(["name": "Kernel Activity (/s)", "ph": "C", "ts": tsUs, "pid": 1, "args": ["IRQs": p.totalIRQPerSec, "CSW": p.contextSwitchesPerSec]])
+        }
+        let root: [String: Any] = ["traceEvents": events, "displayTimeUnit": "ms"]
+        return try? JSONSerialization.data(withJSONObject: root, options: [])
+    }
+
+    private func enrichDisplaysOnMain(_ displays: [ConnectedDisplayMetric]) -> [ConnectedDisplayMetric] {
+        let screens = NSScreen.screens
+        return displays.map { d in
+            var copy = d
+            if let match = screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == d.displayID
+            }) {
+                copy.name = match.localizedName
+                copy.backingScale = Double(match.backingScaleFactor)
+                copy.hdrHeadroom = Double(match.maximumExtendedDynamicRangeColorComponentValue)
+                copy.maxPotentialHDR = Double(match.maximumPotentialExtendedDynamicRangeColorComponentValue)
+            }
+            return copy
+        }
+    }
+
+    private func evaluateAnomalies(at now: Date) {
+        func logIfCooled(_ key: String, category: String, severity: String, title: String, detail: String) {
+            if let prev = lastAnomalyTime[key], now.timeIntervalSince(prev) < 12.0 { return }
+            lastAnomalyTime[key] = now
+            anomalies.insert(AnomalyEvent(timestamp: now, category: category, severity: severity, title: title, detail: detail), at: 0)
+            if anomalies.count > 60 { anomalies.removeLast(anomalies.count - 60) }
+        }
+
+        if thermals.valid && thermals.cpuSpeedLimitPercent > 0 && thermals.cpuSpeedLimitPercent < 95 {
+            logIfCooled("thermal_limit", category: "Thermal", severity: thermals.cpuSpeedLimitPercent < 80 ? "Critical" : "Warning",
+                        title: "CPU Thermal Throttling (\(thermals.cpuSpeedLimitPercent)%)",
+                        detail: String(format: "Peak CPU %.1f °C • State: %@", thermals.cpuMaxTempC, power.thermalState))
+        }
+        if gpu.hasHWStats && gpu.lostPerfPercent >= 8.0 {
+            logIfCooled("gpu_lost_perf", category: "GPU", severity: gpu.lostPerfPercent >= 25.0 ? "Critical" : "Warning",
+                        title: String(format: "GPU Lost Performance %.0f%% (%@)", gpu.lostPerfPercent, gpu.lostPerfReason),
+                        detail: String(format: "Power zone: %@ • %.1f W", gpu.powerZone, gpu.totalWatts))
+        }
+        if memory.pressureLevel >= 2 {
+            logIfCooled("mem_pressure", category: "Memory", severity: memory.pressureLevel >= 4 ? "Critical" : "Warning",
+                        title: "Memory Pressure: \(memory.pressureLabel)",
+                        detail: "\(Formatters.percent(memory.usedPercent)) used • Swap \(Formatters.bytes(memory.swapUsedBytes))")
+        }
+        if mediaBuses.audioXRunsDelta > 0 {
+            logIfCooled("audio_xrun", category: "Audio", severity: "Warning",
+                        title: "Real-Time Audio XRun (\(mediaBuses.audioXRunsDelta))",
+                        detail: "IOAudio2 DMA buffer underrun/overrun detected")
+        }
+        if network.protocols.valid && network.protocols.tcpRetransmitPercent >= 5.0 && network.protocols.tcpTxPacketsPerSec > 20 {
+            logIfCooled("tcp_retrans", category: "Network", severity: "Warning",
+                        title: String(format: "High TCP Retransmits (%.1f%%)", network.protocols.tcpRetransmitPercent),
+                        detail: "\(Formatters.countRate(network.protocols.tcpRetransmitPacketsPerSec)) retransmitted segments")
+        }
+    }
+
     func buildExportSnapshot() -> ExportSnapshot {
         ExportSnapshot(
             capturedAt: Date(),
@@ -1528,7 +1843,11 @@ final class TelemetryStore: ObservableObject {
                 self.ane = frame.ane
                 self.thermals = frame.thermals
                 self.battery = frame.battery
-                self.mediaBuses = frame.mediaBuses
+                var enrichedMedia = frame.mediaBuses
+                if !enrichedMedia.displays.isEmpty {
+                    enrichedMedia.displays = self.enrichDisplaysOnMain(enrichedMedia.displays)
+                }
+                self.mediaBuses = enrichedMedia
                 self.kernel = frame.kernel
                 self.power = frame.power
                 self.pmu = frame.pmu
@@ -1537,6 +1856,13 @@ final class TelemetryStore: ObservableObject {
                 if self.history.count > self.maxHistory {
                     self.history.removeFirst(self.history.count - self.maxHistory)
                 }
+                if self.isRecording {
+                    self.recordedPoints.append(frame.historyPoint)
+                    if self.recordedPoints.count > 36_000 { // ~1 hour at 10 Hz or 10 hours at 1 Hz
+                        self.recordedPoints.removeFirst()
+                    }
+                }
+                self.evaluateAnomalies(at: frame.historyPoint.timestamp)
             }
         }
         t.resume()

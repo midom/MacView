@@ -468,6 +468,14 @@ mv_ioreport_ctx_t *mv_ioreport_create(void) {
         "DRAM",
         "Interrupt Statistics (by index)",
         "Speaker",
+        "DCP",
+        "DCPEXT0",
+        "DCPEXT1",
+        "DCPEXT2",
+        "DCPEXT3",
+        "Interface en0",
+        "Interface en1",
+        "BT Coex",
         NULL
     };
 
@@ -627,6 +635,17 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     __block double media_avd_ws = 0.0, media_ave_ws = 0.0, media_prores_ws = 0.0;
     __block double media_msr_ws = 0.0, media_scodec_ws = 0.0, media_jpeg_ws = 0.0;
     __block double disp_int_ws = 0.0, disp_ext_ws = 0.0, disp_rt_ws = 0.0;
+    __block double bwr_disp_int_bps = 0.0, bwr_disp_ext_bps = 0.0;
+    struct {
+        double bwr_bps[MV_MAX_DISPLAYS];
+        double fps[MV_MAX_DISPLAYS];
+        double apl_sum[MV_MAX_DISPLAYS];
+        double apl_cnt[MV_MAX_DISPLAYS];
+        bool active[MV_MAX_DISPLAYS];
+    } disp_acc;
+    memset(&disp_acc, 0, sizeof(disp_acc));
+    __typeof__(&disp_acc) da = &disp_acc;
+    const char *pipe_names[5] = {"DISPINT", "DISPEXT0", "DISPEXT1", "DISPEXT2", "DISPEXT3"};
     __block double bus_atc0_ws = 0.0, bus_atc1_ws = 0.0, bus_atc2_ws = 0.0, bus_atc3_ws = 0.0;
     __block double bus_pcie_ws = 0.0, bus_ans_ws = 0.0;
     __block double em_pcie_w = 0.0;
@@ -913,6 +932,109 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
                 out->has_ane_hw_stats = true;
                 return 0;
             }
+            // Fine-grained 0.1 GB/s PMP0 BWR per-display real-time scanout bandwidth!
+            if (strcmp(subgroup, "BWR") == 0 && fmt == 2 && strstr(name, "RT RW") != NULL) {
+                double avgGBs = 0.0;
+                int64_t events = 0;
+                if (eval_pmp_distribution(ctx, ch, "GB/s", &avgGBs, NULL, &events) && events > 0) {
+                    double bps = avgGBs * 1e9;
+                    if (strncmp(name, "DISP RT", 7) == 0 || strncmp(name, "DISPINT", 7) == 0) {
+                        bwr_disp_int_bps += bps;
+                        da->bwr_bps[0] = bps;
+                        if (bps > 1e6) da->active[0] = true;
+                        out->has_media_stats = true;
+                    } else if (strncmp(name, "DISPEXT", 7) == 0 && name[7] >= '0' && name[7] <= '3') {
+                        int pi = 1 + (name[7] - '0');
+                        bwr_disp_ext_bps += bps;
+                        da->bwr_bps[pi] = bps;
+                        if (bps > 1e6) da->active[pi] = true;
+                        out->has_media_stats = true;
+                    }
+                }
+                return 0;
+            }
+        }
+
+        // --- 3F. Per-Display DCP / DCPEXT0..3 Live Frame Rate (FPS) & Panel Luminance (APL) ---
+        if ((strcmp(group, "DCP") == 0 || (strncmp(group, "DCPEXT", 6) == 0 && group[6] >= '0' && group[6] <= '3')) &&
+            strcmp(subgroup, "display stats") == 0 && fmt == 1) {
+            int pi = (strcmp(group, "DCP") == 0) ? 0 : (1 + (group[6] - '0'));
+            int64_t val = ctx->getSimpleInt(ch, 0);
+            if (val > 0) {
+                if (strcmp(name, "frame_count") == 0) {
+                    da->fps[pi] = (double)val / dt;
+                    da->active[pi] = true;
+                    out->has_media_stats = true;
+                } else if (strcmp(name, "apl_sum") == 0) {
+                    da->apl_sum[pi] = (double)val;
+                } else if (strcmp(name, "apl_count") == 0) {
+                    da->apl_cnt[pi] = (double)val;
+                }
+            }
+            return 0;
+        }
+
+        // --- 3G. Deep Wi-Fi Radio Airtime (CCA %, PHY Mode, NSS, Expected Latency) & BT Coex ---
+        if (strncmp(group, "Interface en", 12) == 0 && fmt == 2) {
+            int32_t sc = ctx->getStateCount(ch);
+            int64_t best = 0;
+            char best_name[32] = {0};
+            for (int32_t i = 0; i < sc; i++) {
+                int64_t r = ctx->getStateResidency(ch, i);
+                if (r > best) {
+                    best = r;
+                    CFStringRef sn = ctx->getStateName(ch, i);
+                    if (sn) CFStringGetCString(sn, best_name, sizeof(best_name), kCFStringEncodingUTF8);
+                }
+            }
+            if (best > 0) {
+                // Trim leading/trailing spaces
+                char *p = best_name;
+                while (*p == ' ') p++;
+                size_t len = strlen(p);
+                while (len > 0 && p[len - 1] == ' ') p[--len] = '\0';
+
+                out->wifi_airtime.valid = true;
+                if (strcmp(subgroup, "Link Quality Metric State") == 0) {
+                    strncpy(out->wifi_airtime.link_quality, p, sizeof(out->wifi_airtime.link_quality) - 1);
+                } else if (strcmp(subgroup, "Phy Mode") == 0) {
+                    strncpy(out->wifi_airtime.phy_mode, p, sizeof(out->wifi_airtime.phy_mode) - 1);
+                } else if (strcmp(subgroup, "NSS") == 0) {
+                    out->wifi_airtime.nss = atoi(p);
+                } else if (strcmp(subgroup, "Average CCA State") == 0) {
+                    out->wifi_airtime.cca_total_pct = atof(p);
+                } else if (strcmp(subgroup, "IBSS CCA State") == 0) {
+                    out->wifi_airtime.cca_ibss_pct = atof(p);
+                } else if (strcmp(subgroup, "OBSS CCA State") == 0) {
+                    out->wifi_airtime.cca_obss_pct = atof(p);
+                } else if (strcmp(subgroup, "Interference CCA State") == 0) {
+                    out->wifi_airtime.cca_interference_pct = atof(p);
+                } else if (strcmp(subgroup, "Link Open State") == 0) {
+                    out->wifi_airtime.link_open_pct = atof(p);
+                } else if (strcmp(subgroup, "Link Latency State") == 0) {
+                    out->wifi_airtime.expected_latency_ms = atof(p);
+                }
+            }
+            return 0;
+        }
+        if (strcmp(group, "BT Coex") == 0 && fmt == 2) {
+            int32_t sc = ctx->getStateCount(ch);
+            int64_t best = 0;
+            char best_name[24] = {0};
+            for (int32_t i = 0; i < sc; i++) {
+                int64_t r = ctx->getStateResidency(ch, i);
+                if (r > best) {
+                    best = r;
+                    CFStringRef sn = ctx->getStateName(ch, i);
+                    if (sn) CFStringGetCString(sn, best_name, sizeof(best_name), kCFStringEncodingUTF8);
+                }
+            }
+            if (best > 0) {
+                bool isOn = (strncmp(best_name, "On", 2) == 0);
+                if (strcmp(subgroup, "Enabled State") == 0) out->wifi_airtime.bt_coex_enabled = isOn;
+                else if (strcmp(subgroup, "TDM State") == 0) out->wifi_airtime.bt_coex_tdm = isOn;
+            }
+            return 0;
         }
 
         // --- 3E. SoC Stats ANE Hardware Throttling Events ---
@@ -1214,10 +1336,22 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     out->media_msr_bps    = (media_msr_ws / refDiv) * 1e9;
     out->media_scodec_bps = (media_scodec_ws / refDiv) * 1e9;
     out->media_jpeg_bps   = (media_jpeg_ws / refDiv) * 1e9;
-    out->display_int_bps  = (disp_int_ws / refDiv) * 1e9;
+    double intAF = (disp_int_ws / refDiv) * 1e9;
+    out->display_int_bps  = bwr_disp_int_bps > 0.0 ? bwr_disp_int_bps : intAF;
     double extAF = (disp_ext_ws / refDiv) * 1e9;
     double extRT = (disp_rt_ws / refDiv) * 1e9;
-    out->display_ext_bps  = extAF > 0.0 ? extAF : extRT;
+    out->display_ext_bps  = bwr_disp_ext_bps > 0.0 ? bwr_disp_ext_bps : (extAF > 0.0 ? extAF : extRT);
+
+    for (int pi = 0; pi < 5 && out->display_pipe_count < MV_MAX_DISPLAYS; pi++) {
+        if (!disp_acc.active[pi]) continue;
+        mv_display_pipe_t *dp = &out->display_pipes[out->display_pipe_count++];
+        memset(dp, 0, sizeof(*dp));
+        strncpy(dp->name, pipe_names[pi], sizeof(dp->name) - 1);
+        dp->live_fps = disp_acc.fps[pi];
+        dp->scanout_bps = disp_acc.bwr_bps[pi];
+        dp->apl_avg = (disp_acc.apl_cnt[pi] > 0) ? (disp_acc.apl_sum[pi] / disp_acc.apl_cnt[pi]) : 0.0;
+        dp->active = true;
+    }
     out->bus_tb_atc0_bps  = (bus_atc0_ws / refDiv) * 1e9;
     out->bus_tb_atc1_bps  = (bus_atc1_ws / refDiv) * 1e9;
     out->bus_tb_atc2_bps  = (bus_atc2_ws / refDiv) * 1e9;

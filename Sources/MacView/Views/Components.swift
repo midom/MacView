@@ -170,6 +170,15 @@ struct DualRateChart: View {
     var sampleInterval: Double = 1.0
     var maxPoints: Int = 120
     var height: CGFloat = 150
+    var anomalyDates: [Date] = []
+
+    @State private var hoveredPoint: HistoryPoint?
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     private var xDomain: ClosedRange<Date> {
         let end = history.last?.timestamp ?? Date()
@@ -180,6 +189,12 @@ struct DualRateChart: View {
     private var visibleHistory: [HistoryPoint] {
         let start = xDomain.lowerBound
         return history.filter { $0.timestamp >= start }
+    }
+
+    private var visibleAnomalies: [Date] {
+        let start = xDomain.lowerBound
+        let end = xDomain.upperBound
+        return anomalyDates.filter { $0 >= start && $0 <= end }
     }
 
     private var points: [DualSeriesPoint] {
@@ -204,49 +219,116 @@ struct DualRateChart: View {
     }
 
     var body: some View {
-        Chart(points) { pt in
-            AreaMark(
-                x: .value("Time", pt.timestamp),
-                yStart: .value(unit, pt.yStart),
-                yEnd: .value(unit, pt.yEnd)
-            )
-            .foregroundStyle(by: .value("Series", pt.series))
-            .opacity(stacked ? 0.45 : 0.18)
-            .interpolationMethod(.linear)
+        ZStack(alignment: .topLeading) {
+            Chart {
+                ForEach(points) { pt in
+                    AreaMark(
+                        x: .value("Time", pt.timestamp),
+                        yStart: .value(unit, pt.yStart),
+                        yEnd: .value(unit, pt.yEnd)
+                    )
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .opacity(stacked ? 0.45 : 0.18)
+                    .interpolationMethod(.linear)
 
-            LineMark(
-                x: .value("Time", pt.timestamp),
-                y: .value(unit, pt.yEnd)
-            )
-            .foregroundStyle(by: .value("Series", pt.series))
-            .lineStyle(StrokeStyle(lineWidth: stacked ? 1.5 : 2))
-            .interpolationMethod(.linear)
-        }
-        .chartForegroundStyleScale([
-            labelA: colorA,
-            labelB: colorB,
-        ])
-        .chartXScale(domain: xDomain)
-        .chartYScale(domain: yDomain)
-        .chartPlotStyle { plot in
-            plot.clipped()
-        }
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
-                AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
-                AxisValueLabel {
-                    if let d = val.as(Double.self) {
-                        Text(String(format: d >= 10 ? "%.0f" : "%.1f", d) + (unit.isEmpty ? "" : " \(unit)"))
-                            .font(.system(size: 10))
-                            .monospacedDigit()
+                    LineMark(
+                        x: .value("Time", pt.timestamp),
+                        y: .value(unit, pt.yEnd)
+                    )
+                    .foregroundStyle(by: .value("Series", pt.series))
+                    .lineStyle(StrokeStyle(lineWidth: stacked ? 1.5 : 2))
+                    .interpolationMethod(.linear)
+                }
+
+                ForEach(visibleAnomalies, id: \.self) { ts in
+                    RuleMark(x: .value("Anomaly", ts))
+                        .foregroundStyle(Color.red.opacity(0.45))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
+
+                if let hp = hoveredPoint {
+                    RuleMark(x: .value("Hover", hp.timestamp))
+                        .foregroundStyle(Color.primary.opacity(0.4))
+                        .lineStyle(StrokeStyle(lineWidth: 1))
+                }
+            }
+            .chartForegroundStyleScale([
+                labelA: colorA,
+                labelB: colorB,
+            ])
+            .chartXScale(domain: xDomain)
+            .chartYScale(domain: yDomain)
+            .chartPlotStyle { plot in
+                plot.clipped()
+            }
+            .chartXAxis(.hidden)
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
+                    AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
+                    AxisValueLabel {
+                        if let d = val.as(Double.self) {
+                            Text(String(format: d >= 10 ? "%.0f" : "%.1f", d) + (unit.isEmpty ? "" : " \(unit)"))
+                                .font(.system(size: 10))
+                                .monospacedDigit()
+                        }
                     }
                 }
             }
+            .chartLegend(position: .top, alignment: .trailing)
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(.clear)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let loc):
+                                guard let plotFrame = proxy.plotFrame else { return }
+                                let xPos = loc.x - geo[plotFrame].origin.x
+                                if let date: Date = proxy.value(atX: xPos) {
+                                    hoveredPoint = nearestPoint(to: date)
+                                }
+                            case .ended:
+                                hoveredPoint = nil
+                            }
+                        }
+                }
+            }
+            .frame(height: height)
+            .animation(nil, value: history.count)
+
+            if let hp = hoveredPoint {
+                let va = valueA(hp)
+                let vb = valueB(hp)
+                HStack(spacing: 8) {
+                    Text(Self.timeFormatter.string(from: hp.timestamp))
+                        .foregroundStyle(.secondary)
+                    Text("\(labelA): \(formatVal(va))")
+                        .foregroundStyle(colorA)
+                    Text("\(labelB): \(formatVal(vb))")
+                        .foregroundStyle(colorB)
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .monospacedDigit()
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .padding(.leading, 46)
+                .padding(.top, 2)
+                .allowsHitTesting(false)
+            }
         }
-        .chartLegend(position: .top, alignment: .trailing)
-        .frame(height: height)
-        .animation(nil, value: history.count)
+    }
+
+    private func formatVal(_ v: Double) -> String {
+        let s = v >= 10 ? String(format: "%.1f", v) : String(format: "%.2f", v)
+        return unit.isEmpty ? s : "\(s) \(unit)"
+    }
+
+    private func nearestPoint(to date: Date) -> HistoryPoint? {
+        let vis = visibleHistory
+        return vis.min(by: { abs($0.timestamp.timeIntervalSince(date)) < abs($1.timestamp.timeIntervalSince(date)) })
     }
 
     private var yDomain: ClosedRange<Double> {
@@ -271,6 +353,15 @@ struct SingleRateChart: View {
     var sampleInterval: Double = 1.0
     var maxPoints: Int = 120
     var height: CGFloat = 140
+    var anomalyDates: [Date] = []
+
+    @State private var hoveredPoint: HistoryPoint?
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     private var xDomain: ClosedRange<Date> {
         let end = history.last?.timestamp ?? Date()
@@ -283,49 +374,110 @@ struct SingleRateChart: View {
         return history.filter { $0.timestamp >= start }
     }
 
-    var body: some View {
-        Chart(visibleHistory) { pt in
-            AreaMark(
-                x: .value("Time", pt.timestamp),
-                y: .value(label, value(pt))
-            )
-            .foregroundStyle(
-                LinearGradient(
-                    colors: [color.opacity(0.32), color.opacity(0.02)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .interpolationMethod(.linear)
+    private var visibleAnomalies: [Date] {
+        let start = xDomain.lowerBound
+        let end = xDomain.upperBound
+        return anomalyDates.filter { $0 >= start && $0 <= end }
+    }
 
-            LineMark(
-                x: .value("Time", pt.timestamp),
-                y: .value(label, value(pt))
-            )
-            .foregroundStyle(color)
-            .lineStyle(StrokeStyle(lineWidth: 2))
-            .interpolationMethod(.linear)
-        }
-        .chartXScale(domain: xDomain)
-        .chartYScale(domain: yDomain)
-        .chartPlotStyle { plot in
-            plot.clipped()
-        }
-        .chartXAxis(.hidden)
-        .chartYAxis {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
-                AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
-                AxisValueLabel {
-                    if let d = val.as(Double.self) {
-                        Text(String(format: d >= 10 ? "%.0f" : "%.2f", d) + (unit.isEmpty ? "" : " \(unit)"))
-                            .font(.system(size: 10))
-                            .monospacedDigit()
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Chart {
+                ForEach(visibleHistory) { pt in
+                    AreaMark(
+                        x: .value("Time", pt.timestamp),
+                        y: .value(label, value(pt))
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [color.opacity(0.32), color.opacity(0.02)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .interpolationMethod(.linear)
+
+                    LineMark(
+                        x: .value("Time", pt.timestamp),
+                        y: .value(label, value(pt))
+                    )
+                    .foregroundStyle(color)
+                    .lineStyle(StrokeStyle(lineWidth: 2))
+                    .interpolationMethod(.linear)
+                }
+
+                ForEach(visibleAnomalies, id: \.self) { ts in
+                    RuleMark(x: .value("Anomaly", ts))
+                        .foregroundStyle(Color.red.opacity(0.45))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
+
+                if let hp = hoveredPoint {
+                    RuleMark(x: .value("Hover", hp.timestamp))
+                        .foregroundStyle(Color.primary.opacity(0.4))
+                        .lineStyle(StrokeStyle(lineWidth: 1))
+                }
+            }
+            .chartXScale(domain: xDomain)
+            .chartYScale(domain: yDomain)
+            .chartPlotStyle { plot in
+                plot.clipped()
+            }
+            .chartXAxis(.hidden)
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { val in
+                    AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
+                    AxisValueLabel {
+                        if let d = val.as(Double.self) {
+                            Text(String(format: d >= 10 ? "%.0f" : "%.2f", d) + (unit.isEmpty ? "" : " \(unit)"))
+                                .font(.system(size: 10))
+                                .monospacedDigit()
+                        }
                     }
                 }
             }
+            .chartOverlay { proxy in
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(.clear)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let loc):
+                                guard let plotFrame = proxy.plotFrame else { return }
+                                let xPos = loc.x - geo[plotFrame].origin.x
+                                if let date: Date = proxy.value(atX: xPos) {
+                                    hoveredPoint = visibleHistory.min(by: { abs($0.timestamp.timeIntervalSince(date)) < abs($1.timestamp.timeIntervalSince(date)) })
+                                }
+                            case .ended:
+                                hoveredPoint = nil
+                            }
+                        }
+                }
+            }
+            .frame(height: height)
+            .animation(nil, value: history.count)
+
+            if let hp = hoveredPoint {
+                let v = value(hp)
+                let vs = v >= 10 ? String(format: "%.1f", v) : String(format: "%.2f", v)
+                HStack(spacing: 8) {
+                    Text(Self.timeFormatter.string(from: hp.timestamp))
+                        .foregroundStyle(.secondary)
+                    Text("\(label): \(unit.isEmpty ? vs : "\(vs) \(unit)")")
+                        .foregroundStyle(color)
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .monospacedDigit()
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .padding(.leading, 46)
+                .padding(.top, 2)
+                .allowsHitTesting(false)
+            }
         }
-        .frame(height: height)
-        .animation(nil, value: history.count)
     }
 
     private var yDomain: ClosedRange<Double> {

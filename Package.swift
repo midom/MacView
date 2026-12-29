@@ -25,6 +25,7 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("CoreGraphics"),
             ]
         ),
         .executableTarget(

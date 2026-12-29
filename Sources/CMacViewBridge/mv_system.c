@@ -685,3 +685,171 @@ uint32_t mv_sample_processes(mv_process_info_t *out_procs, uint32_t max_count) {
     free(pids);
     return written;
 }
+
+// ---------------------------------------------------------------------------
+// 10. Deep Per-Process Inspector (Args, Peak Mem, Write Amp, Threads, Open FDs)
+// ---------------------------------------------------------------------------
+
+static const char *thread_run_state_name(int state) {
+    switch (state) {
+        case TH_STATE_RUNNING:         return "RUNNING";
+        case TH_STATE_STOPPED:         return "STOPPED";
+        case TH_STATE_WAITING:         return "SLEEP";
+        case TH_STATE_UNINTERRUPTIBLE: return "UNINT";
+        case TH_STATE_HALTED:          return "HALTED";
+        default:                       return "OTHER";
+    }
+}
+
+static void read_proc_cmdline(int32_t pid, char *out_buf, size_t out_len) {
+    out_buf[0] = '\0';
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t sz = 0;
+    if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz < sizeof(int) || sz > 262144) return;
+
+    char *raw = (char *)malloc(sz);
+    if (!raw) return;
+    if (sysctl(mib, 3, raw, &sz, NULL, 0) != 0) {
+        free(raw);
+        return;
+    }
+
+    int argc = 0;
+    memcpy(&argc, raw, sizeof(int));
+    char *p = raw + sizeof(int);
+    char *end = raw + sz;
+
+    // Skip exec_path and trailing NULs
+    while (p < end && *p != '\0') p++;
+    while (p < end && *p == '\0') p++;
+
+    size_t pos = 0;
+    for (int i = 0; i < argc && p < end; i++) {
+        size_t alen = strnlen(p, (size_t)(end - p));
+        if (alen == 0) break;
+        if (pos > 0 && pos + 1 < out_len) out_buf[pos++] = ' ';
+        size_t copy = alen;
+        if (pos + copy >= out_len) copy = out_len - pos - 1;
+        if (copy > 0) {
+            memcpy(out_buf + pos, p, copy);
+            pos += copy;
+            out_buf[pos] = '\0';
+        }
+        p += alen + 1;
+    }
+    free(raw);
+}
+
+bool mv_inspect_process(int32_t pid, mv_process_detail_t *out) {
+    if (!out || pid <= 0) return false;
+    memset(out, 0, sizeof(*out));
+    out->pid = pid;
+
+    read_proc_cmdline(pid, out->cmdline, sizeof(out->cmdline));
+
+    struct rusage_info_v6 ru;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&ru) == 0) {
+        out->valid = true;
+        out->peak_memory_bytes     = ru.ri_lifetime_max_phys_footprint;
+        out->logical_writes_bytes  = ru.ri_logical_writes;
+        out->physical_writes_bytes = ru.ri_diskio_byteswritten;
+        out->interrupt_wakeups     = ru.ri_interrupt_wkups;
+    }
+
+    // Enumerate threads (note: PROC_PIDLISTTHREADS requires a non-NULL buffer directly)
+    {
+        uint64_t tids[256];
+        int got = proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, tids, (int)sizeof(tids));
+        int actual = got > 0 ? (got / (int)sizeof(uint64_t)) : 0;
+        for (int i = 0; i < actual && out->thread_count < MV_MAX_PROC_THREADS; i++) {
+            struct proc_threadinfo ti;
+            if (proc_pidinfo(pid, PROC_PIDTHREADINFO, tids[i], &ti, sizeof(ti)) == (int)sizeof(ti)) {
+                mv_process_thread_t *t = &out->threads[out->thread_count++];
+                memset(t, 0, sizeof(*t));
+                t->thread_id = tids[i];
+                if (ti.pth_name[0] != '\0') {
+                    strncpy(t->name, ti.pth_name, sizeof(t->name) - 1);
+                } else {
+                    snprintf(t->name, sizeof(t->name), "Thread 0x%llx", (unsigned long long)(tids[i] & 0xFFFF));
+                }
+                t->cpu_usage_pct = (double)ti.pth_cpu_usage / 10.0; // TH_USAGE_SCALE = 1000 => /10 = %
+                t->user_time_ms = (double)ti.pth_user_time / 1e6;
+                t->system_time_ms = (double)ti.pth_system_time / 1e6;
+                t->priority = ti.pth_curpri;
+                strncpy(t->run_state, thread_run_state_name(ti.pth_run_state), sizeof(t->run_state) - 1);
+                out->valid = true;
+            }
+        }
+    }
+
+    // Enumerate open file descriptors (vnodes, sockets, pipes, kqueues)
+    int fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (fdBytes > 0) {
+        int nFd = fdBytes / (int)sizeof(struct proc_fdinfo);
+        if (nFd > 512) nFd = 512;
+        struct proc_fdinfo *fds = (struct proc_fdinfo *)calloc((size_t)nFd, sizeof(struct proc_fdinfo));
+        if (fds) {
+            int got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, nFd * (int)sizeof(struct proc_fdinfo));
+            int actual = got > 0 ? (got / (int)sizeof(struct proc_fdinfo)) : 0;
+            for (int i = 0; i < actual && out->fd_count < MV_MAX_PROC_FDS; i++) {
+                mv_process_fd_t *entry = &out->fds[out->fd_count];
+                memset(entry, 0, sizeof(*entry));
+                entry->fd = fds[i].proc_fd;
+
+                if (fds[i].proc_fdtype == PROX_FDTYPE_VNODE) {
+                    struct vnode_fdinfowithpath vp;
+                    if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &vp, sizeof(vp)) > 0) {
+                        strncpy(entry->kind, "FILE", sizeof(entry->kind) - 1);
+                        strncpy(entry->path, vp.pvip.vip_path, sizeof(entry->path) - 1);
+                        out->fd_count++;
+                        out->valid = true;
+                    }
+                } else if (fds[i].proc_fdtype == PROX_FDTYPE_SOCKET) {
+                    struct socket_fdinfo si;
+                    if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof(si)) > 0) {
+                        int fam = si.psi.soi_family;
+                        if (fam == AF_INET || fam == AF_INET6) {
+                            char lbuf[64] = {0}, rbuf[64] = {0};
+                            uint16_t lp = 0, rp = 0;
+                            bool isTCP = (si.psi.soi_kind == SOCKINFO_TCP);
+                            strncpy(entry->kind, isTCP ? "TCP" : "UDP", sizeof(entry->kind) - 1);
+                            struct in_sockinfo *ini = isTCP ? &si.psi.soi_proto.pri_tcp.tcpsi_ini : &si.psi.soi_proto.pri_in;
+                            lp = ntohs((uint16_t)ini->insi_lport);
+                            rp = ntohs((uint16_t)ini->insi_fport);
+                            if (fam == AF_INET) {
+                                inet_ntop(AF_INET, &ini->insi_laddr.ina_46.i46a_addr4, lbuf, sizeof(lbuf));
+                                inet_ntop(AF_INET, &ini->insi_faddr.ina_46.i46a_addr4, rbuf, sizeof(rbuf));
+                            } else {
+                                inet_ntop(AF_INET6, &ini->insi_laddr.ina_6, lbuf, sizeof(lbuf));
+                                inet_ntop(AF_INET6, &ini->insi_faddr.ina_6, rbuf, sizeof(rbuf));
+                            }
+                            if (rp > 0) snprintf(entry->path, sizeof(entry->path), "%s:%u -> %s:%u", lbuf, lp, rbuf, rp);
+                            else snprintf(entry->path, sizeof(entry->path), "%s:%u", lbuf, lp);
+                            out->fd_count++;
+                            out->valid = true;
+                        } else if (fam == AF_UNIX) {
+                            strncpy(entry->kind, "UNIX", sizeof(entry->kind) - 1);
+                            const char *up = si.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path;
+                            strncpy(entry->path, (up && up[0]) ? up : "(unix socket)", sizeof(entry->path) - 1);
+                            out->fd_count++;
+                            out->valid = true;
+                        }
+                    }
+                } else if (fds[i].proc_fdtype == PROX_FDTYPE_PIPE) {
+                    strncpy(entry->kind, "PIPE", sizeof(entry->kind) - 1);
+                    snprintf(entry->path, sizeof(entry->path), "pipe");
+                    out->fd_count++;
+                    out->valid = true;
+                } else if (fds[i].proc_fdtype == PROX_FDTYPE_KQUEUE) {
+                    strncpy(entry->kind, "KQUEUE", sizeof(entry->kind) - 1);
+                    snprintf(entry->path, sizeof(entry->path), "kqueue");
+                    out->fd_count++;
+                    out->valid = true;
+                }
+            }
+            free(fds);
+        }
+    }
+
+    return out->valid;
+}

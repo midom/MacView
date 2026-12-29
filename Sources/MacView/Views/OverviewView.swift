@@ -111,7 +111,8 @@ struct OverviewView: View {
                             fixedMax: 100,
                             stacked: true,
                             sampleInterval: store.sampleInterval,
-                            maxPoints: store.maxHistory
+                            maxPoints: store.maxHistory,
+                            anomalyDates: store.anomalyDates
                         )
                     }
 
@@ -169,7 +170,8 @@ struct OverviewView: View {
                             valueB: { $0.diskWriteMBs },
                             unit: "MB/s",
                             sampleInterval: store.sampleInterval,
-                            maxPoints: store.maxHistory
+                            maxPoints: store.maxHistory,
+                            anomalyDates: store.anomalyDates
                         )
                     }
 
@@ -184,7 +186,8 @@ struct OverviewView: View {
                             valueB: { $0.netTxMBs },
                             unit: "MB/s",
                             sampleInterval: store.sampleInterval,
-                            maxPoints: store.maxHistory
+                            maxPoints: store.maxHistory,
+                            anomalyDates: store.anomalyDates
                         )
                     }
                 }

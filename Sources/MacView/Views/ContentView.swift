@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @ObservedObject var store: TelemetryStore
     @Binding var selectedSection: SidebarSection
+    @ObservedObject private var hud = MiniHUDController.shared
     @State private var exportAlertMessage: String?
+    @State private var showAnomaliesPopover = false
     @State private var keyMonitor: Any?
 
     var body: some View {
@@ -110,6 +112,49 @@ struct ContentView: View {
                     .help(store.isPaused ? "Resume live updates" : "Pause live updates")
 
                     Button {
+                        store.toggleRecording()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: store.isRecording ? "stop.circle.fill" : "record.circle")
+                                .foregroundColor(store.isRecording ? .red : .primary)
+                            if store.isRecording {
+                                Text("\(store.recordedPoints.count)")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.red)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    .help(store.isRecording ? "Stop session recording (\(store.recordedPoints.count) samples captured)" : "Record telemetry time-series for CSV / JSON / Perfetto export")
+
+                    Button {
+                        showAnomaliesPopover.toggle()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: store.anomalies.isEmpty ? "bell" : "exclamationmark.triangle.fill")
+                                .foregroundColor(store.anomalies.isEmpty ? .secondary : .orange)
+                            if !store.anomalies.isEmpty {
+                                Text("\(store.anomalies.count)")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.orange)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    .help("Thermal throttling, GPU, memory, audio & network anomaly log")
+                    .popover(isPresented: $showAnomaliesPopover) {
+                        anomaliesPopoverView
+                    }
+
+                    Button {
+                        hud.toggle(store: store)
+                    } label: {
+                        Label("Mini HUD", systemImage: hud.isVisible ? "pip.fill" : "pip")
+                    }
+                    .tint(hud.isVisible ? .accentColor : nil)
+                    .help("Toggle always-on-top floating Mini HUD")
+
+                    Button {
                         if store.pmu.isActive {
                             if !store.pmu.isRootDirect { store.disablePMU() }
                         } else {
@@ -125,12 +170,22 @@ struct ContentView: View {
                     .disabled(store.isEnablingPMU || store.pmu.isRootDirect)
                     .help("Enable or disable elevated hardware PMU cache & pipeline counters")
 
-                    Button {
-                        exportSnapshot()
+                    Menu {
+                        Button("Export Current Snapshot (JSON)…") { exportSnapshot() }
+                        Divider()
+                        let nPts = store.recordedPoints.isEmpty ? store.history.count : store.recordedPoints.count
+                        let srcLabel = store.recordedPoints.isEmpty ? "History" : "Recording"
+                        Button("Export \(srcLabel) as CSV (\(nPts) pts)…") { exportTimeSeriesCSV() }
+                        Button("Export \(srcLabel) as JSON (\(nPts) pts)…") { exportTimeSeriesJSON() }
+                        Button("Export Perfetto Trace (ui.perfetto.dev)…") { exportPerfettoTrace() }
+                        if !store.recordedPoints.isEmpty {
+                            Divider()
+                            Button("Clear Recorded Buffer", role: .destructive) { store.clearRecording() }
+                        }
                     } label: {
-                        Label("Export JSON", systemImage: "square.and.arrow.up")
+                        Label("Export", systemImage: "square.and.arrow.up")
                     }
-                    .help("Export current hardware & system metrics snapshot to JSON")
+                    .help("Export snapshot or recorded time-series (CSV / JSON / Perfetto)")
                 }
             }
         }
@@ -303,6 +358,61 @@ struct ContentView: View {
         }
     }
 
+    private var anomaliesPopoverView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("System Anomalies & Throttle Log", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.orange)
+                Spacer()
+                if !store.anomalies.isEmpty {
+                    Button("Clear") { store.clearAnomalies() }
+                        .controlSize(.mini)
+                }
+            }
+            Divider()
+            if store.anomalies.isEmpty {
+                Text("No throttling, memory pressure, audio XRuns, or retransmit spikes detected.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(store.anomalies.prefix(25)) { ev in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(ev.category.uppercased())
+                                        .font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background((ev.severity == "Critical" ? Color.red : Color.orange).opacity(0.16), in: Capsule())
+                                        .foregroundStyle(ev.severity == "Critical" ? .red : .orange)
+                                    Text(ev.title)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(ev.timestamp, style: .time)
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.tertiary)
+                                        .monospacedDigit()
+                                }
+                                Text(ev.detail)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(7)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+                .frame(maxHeight: 280)
+            }
+        }
+        .padding(12)
+        .frame(width: 360)
+    }
+
     private func exportSnapshot() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
@@ -316,6 +426,57 @@ struct ContentView: View {
                 let data = try encoder.encode(snap)
                 try data.write(to: url)
                 exportAlertMessage = "Saved snapshot to \(url.path)"
+            } catch {
+                exportAlertMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportTimeSeriesCSV() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "macview-recording.csv"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try store.buildRecordingCSV().write(to: url, atomically: true, encoding: .utf8)
+                exportAlertMessage = "Saved time-series CSV to \(url.path)"
+            } catch {
+                exportAlertMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportTimeSeriesJSON() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "macview-recording.json"
+        if panel.runModal() == .OK, let url = panel.url {
+            let pts = store.recordedPoints.isEmpty ? store.history : store.recordedPoints
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted]
+            encoder.dateEncodingStrategy = .iso8601
+            do {
+                let data = try encoder.encode(pts)
+                try data.write(to: url)
+                exportAlertMessage = "Saved \(pts.count) time-series points to \(url.path)"
+            } catch {
+                exportAlertMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportPerfettoTrace() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "macview-perfetto-trace.json"
+        if panel.runModal() == .OK, let url = panel.url {
+            guard let data = store.buildPerfettoTraceJSON() else {
+                exportAlertMessage = "No telemetry samples available yet."
+                return
+            }
+            do {
+                try data.write(to: url)
+                exportAlertMessage = "Saved Perfetto trace to \(url.path). Open ui.perfetto.dev and drop this file to inspect."
             } catch {
                 exportAlertMessage = "Export failed: \(error.localizedDescription)"
             }

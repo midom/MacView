@@ -121,6 +121,22 @@ final class MacViewBridgeTests: XCTestCase {
         var audio = mv_coreaudio_snapshot_t()
         _ = mv_sample_coreaudio(&audio)
         print("CoreAudio valid=\(audio.valid) devices=\(audio.device_count) activeProcs=\(audio.active_proc_count)")
+
+        var disps = [mv_display_info_t](repeating: mv_display_info_t(), count: Int(MV_MAX_DISPLAYS))
+        let nDisp = mv_sample_displays(&disps, UInt32(MV_MAX_DISPLAYS))
+        var usbs = [mv_usb_device_t](repeating: mv_usb_device_t(), count: Int(MV_MAX_USB_DEVICES))
+        let nUSB = mv_sample_usb_devices(&usbs, UInt32(MV_MAX_USB_DEVICES))
+        var pcies = [mv_pcie_device_t](repeating: mv_pcie_device_t(), count: Int(MV_MAX_PCIE_DEVICES))
+        let nPCIe = mv_sample_pcie_devices(&pcies, UInt32(MV_MAX_PCIE_DEVICES))
+        var stExtra = mv_storage_extra_t()
+        _ = mv_sample_storage_extra(&stExtra)
+
+        var procDetail = mv_process_detail_t()
+        XCTAssertTrue(mv_inspect_process(getpid(), &procDetail))
+        XCTAssertTrue(procDetail.valid)
+        XCTAssertGreaterThan(procDetail.thread_count, 0)
+        XCTAssertGreaterThan(procDetail.fd_count, 0)
+        print("v1.4 bridge: disps=\(nDisp) usb=\(nUSB) pcie=\(nPCIe) purgeable=\(stExtra.purgeable_bytes) selfThreads=\(procDetail.thread_count) selfFDs=\(procDetail.fd_count)")
     }
 
     func testBatteryTelemetryBridge() {

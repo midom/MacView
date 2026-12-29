@@ -87,12 +87,32 @@ struct MacViewApp: App {
                     )
                 }
                 Divider()
-                Button("Open MacView") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    for win in NSApp.windows {
-                        if win.canBecomeMain {
-                            win.makeKeyAndOrderFront(nil)
+                Text("Menu Bar Readouts")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 4) {
+                    Toggle("CPU", isOn: $store.showMenuCPU)
+                    Toggle("GPU", isOn: $store.showMenuGPU)
+                    Toggle("Power", isOn: $store.showMenuPower)
+                    Toggle("Temp", isOn: $store.showMenuTemp)
+                    Toggle("MemBW", isOn: $store.showMenuMemBW)
+                    Toggle("Net", isOn: $store.showMenuNet)
+                }
+                .toggleStyle(.checkbox)
+                .font(.system(size: 10))
+                Divider()
+                HStack {
+                    Button("Open MacView") {
+                        NSApp.activate(ignoringOtherApps: true)
+                        for win in NSApp.windows {
+                            if win.canBecomeMain {
+                                win.makeKeyAndOrderFront(nil)
+                            }
                         }
+                    }
+                    Spacer()
+                    Button("Mini HUD") {
+                        MiniHUDController.shared.toggle(store: store)
                     }
                 }
                 Button("Quit MacView") {
@@ -102,11 +122,11 @@ struct MacViewApp: App {
                 .keyboardShortcut("q")
             }
             .padding(12)
-            .frame(width: 250)
+            .frame(width: 268)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "cpu")
-                Text(String(format: "%.0f%%", store.cpu.totalPercent))
+                Text(store.menuBarLabelText)
                     .monospacedDigit()
             }
         }

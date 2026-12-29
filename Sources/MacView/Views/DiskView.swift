@@ -187,6 +187,37 @@ struct DiskView: View {
                     }
                 }
 
+                // APFS Purgeable Space & Local Snapshots
+                if store.disk.purgeableBytes > 0 || !store.disk.apfsSnapshots.isEmpty {
+                    SectionCard(
+                        title: "APFS Purgeable Space & Local Snapshots",
+                        subtitle: "Reclaimable macOS cache/Time Machine space and mounted APFS snapshots",
+                        icon: "clock.arrow.circlepath",
+                        accent: .purple
+                    ) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            KeyValueRow(
+                                label: "Purgeable / Reclaimable Space",
+                                value: Formatters.bytes(store.disk.purgeableBytes),
+                                valueColor: store.disk.purgeableBytes > 50_000_000_000 ? .orange : .purple
+                            )
+                            KeyValueRow(
+                                label: "Local APFS Snapshots",
+                                value: store.disk.apfsSnapshots.isEmpty ? "None detected (or root-restricted)" : "\(store.disk.apfsSnapshots.count)"
+                            )
+                            if !store.disk.apfsSnapshots.isEmpty {
+                                Divider()
+                                ForEach(store.disk.apfsSnapshots.prefix(12), id: \.self) { snap in
+                                    Text(snap)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Top Disk-Active Processes
                 SectionCard(title: "Top Disk I/O Processes", subtitle: "Sorted by live + cumulative disk I/O", icon: "list.bullet", accent: .teal) {
                     VStack(spacing: 4) {

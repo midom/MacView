@@ -308,6 +308,8 @@ struct DiskMetrics: Codable {
     var devices: [DiskDeviceMetrics] = []
     var volumes: [VolumeMetrics] = []
     var nvmeSmart: [NVMeSmartMetric] = []
+    var purgeableBytes: UInt64 = 0
+    var apfsSnapshots: [String] = []
 }
 
 // MARK: - Network Telemetry
@@ -384,6 +386,21 @@ struct SocketMetric: Identifiable, Codable {
     let remotePort: UInt16
 }
 
+struct WiFiAirtimeMetric: Codable {
+    var valid: Bool = false
+    var linkQuality: String = ""
+    var phyMode: String = ""
+    var nss: Int = 0
+    var ccaTotalPercent: Double = 0
+    var ccaIBSSPercent: Double = 0
+    var ccaOBSSPercent: Double = 0
+    var ccaInterferencePercent: Double = 0
+    var linkOpenPercent: Double = 0
+    var expectedLatencyMs: Double = 0
+    var btCoexEnabled: Bool = false
+    var btCoexTDM: Bool = false
+}
+
 struct NetworkMetrics: Codable {
     var rxBytesPerSec: Double = 0
     var txBytesPerSec: Double = 0
@@ -394,6 +411,7 @@ struct NetworkMetrics: Codable {
     var interfaces: [NetworkInterfaceMetrics] = []
     var protocols: NetworkProtocolMetrics = NetworkProtocolMetrics()
     var wifi: WiFiStatusMetric = WiFiStatusMetric()
+    var wifiAirtime: WiFiAirtimeMetric = WiFiAirtimeMetric()
     var topProcesses: [NetProcessMetric] = []
     var sockets: [SocketMetric] = []
 }
@@ -834,6 +852,48 @@ struct AudioProcessMetric: Identifiable, Codable {
     let isRunningInput: Bool
 }
 
+struct DisplayPipeMetric: Identifiable, Codable {
+    var id: String { name }
+    let name: String
+    let liveFPS: Double
+    let scanoutBytesPerSec: Double
+    let aplAvg: Double
+    let active: Bool
+}
+
+struct ConnectedDisplayMetric: Identifiable, Codable {
+    var id: UInt32 { displayID }
+    let displayID: UInt32
+    var name: String
+    let pixelWidth: Int
+    let pixelHeight: Int
+    var backingScale: Double
+    let maxRefreshHz: Double
+    var hdrHeadroom: Double
+    var maxPotentialHDR: Double
+    let isBuiltin: Bool
+    let isMain: Bool
+}
+
+struct USBDeviceMetric: Identifiable, Codable {
+    var id: String { "\(name)-\(locationID)" }
+    let name: String
+    let vendor: String
+    let speedLabel: String
+    let speedMbps: Double
+    let locationID: UInt32
+    let busPowerMa: Int
+}
+
+struct PCIeDeviceMetric: Identifiable, Codable {
+    var id: String { "\(name)-\(vendorID)-\(deviceID)-\(linkGen)" }
+    let name: String
+    let vendorID: UInt16
+    let deviceID: UInt16
+    let linkGen: Int
+    let linkWidth: Int
+}
+
 struct MediaBusAudioMetrics: Codable {
     var hasMediaStats: Bool = false
     var avdDecodeBytesPerSec: Double = 0
@@ -844,6 +904,8 @@ struct MediaBusAudioMetrics: Codable {
     var jpegBytesPerSec: Double = 0
     var displayInternalBytesPerSec: Double = 0
     var displayExternalBytesPerSec: Double = 0
+    var displayPipes: [DisplayPipeMetric] = []
+    var displays: [ConnectedDisplayMetric] = []
 
     var hasBusStats: Bool = false
     var tbATC0BytesPerSec: Double = 0
@@ -853,6 +915,8 @@ struct MediaBusAudioMetrics: Codable {
     var pcieBytesPerSec: Double = 0
     var nvmeFabricBytesPerSec: Double = 0
     var pciePortsWatts: Double = 0
+    var usbDevices: [USBDeviceMetric] = []
+    var pcieDevices: [PCIeDeviceMetric] = []
 
     var hasAudioStats: Bool = false
     var audioSampleRateHz: Double = 0
@@ -861,6 +925,10 @@ struct MediaBusAudioMetrics: Codable {
     var audioXRunsDelta: UInt64 = 0
     var audioDevices: [AudioDeviceMetric] = []
     var activeAudioProcesses: [AudioProcessMetric] = []
+
+    var maxLiveDisplayFPS: Double {
+        displayPipes.map(\.liveFPS).max() ?? 0
+    }
 
     var primaryAudioDevice: AudioDeviceMetric? {
         if let activeOut = audioDevices.first(where: { $0.isRunning && $0.hasOutput }) { return activeOut }
@@ -950,10 +1018,64 @@ struct ProcessEntry: Identifiable, Codable {
     }
 }
 
+// MARK: - Deep Process Inspector & System Anomalies
+
+struct ProcessThreadMetric: Identifiable, Codable {
+    var id: UInt64 { threadID }
+    let threadID: UInt64
+    let name: String
+    let cpuUsagePercent: Double
+    let userTimeMs: Double
+    let systemTimeMs: Double
+    let priority: Int
+    let runState: String
+}
+
+struct ProcessFDMetric: Identifiable, Codable {
+    var id: Int { fd }
+    let fd: Int
+    let kind: String
+    let path: String
+}
+
+struct ProcessDetailInfo: Codable {
+    let pid: Int32
+    let cmdline: String
+    let peakMemoryBytes: UInt64
+    let logicalWritesBytes: UInt64
+    let physicalWritesBytes: UInt64
+    let interruptWakeups: UInt64
+    let threads: [ProcessThreadMetric]
+    let openFDs: [ProcessFDMetric]
+
+    var writeAmplification: Double {
+        guard logicalWritesBytes > 4096, physicalWritesBytes > 0 else { return 0 }
+        return Double(physicalWritesBytes) / Double(logicalWritesBytes)
+    }
+}
+
+struct AnomalyEvent: Identifiable, Codable {
+    let id: UUID
+    let timestamp: Date
+    let category: String   // "Thermal", "GPU", "Memory", "Audio", "Network"
+    let severity: String   // "Warning", "Critical"
+    let title: String
+    let detail: String
+
+    init(timestamp: Date = Date(), category: String, severity: String, title: String, detail: String) {
+        self.id = UUID()
+        self.timestamp = timestamp
+        self.category = category
+        self.severity = severity
+        self.title = title
+        self.detail = detail
+    }
+}
+
 // MARK: - Time-Series History
 
-struct HistoryPoint: Identifiable {
-    let id = UUID()
+struct HistoryPoint: Identifiable, Codable {
+    var id = UUID()
     let timestamp: Date
     let cpuTotal: Double
     let cpuUser: Double
