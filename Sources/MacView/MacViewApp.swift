@@ -48,6 +48,7 @@ struct MacViewApp: App {
                     .font(.system(size: 12, weight: .bold))
                 Divider()
                 KeyValueRow(label: "CPU", value: Formatters.percent(store.cpu.totalPercent))
+                KeyValueRow(label: "GPU", value: Formatters.percent(store.gpu.deviceUtilizationPercent))
                 KeyValueRow(label: "Memory", value: "\(Formatters.bytes(store.memory.usedBytes)) (\(Formatters.percent(store.memory.usedPercent)))")
                 if store.memory.effectiveBandwidthBytesPerSec > 0 {
                     KeyValueRow(label: "Mem BW", value: Formatters.rateBytes(store.memory.effectiveBandwidthBytesPerSec))

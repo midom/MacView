@@ -65,6 +65,8 @@ struct ContentView: View {
                     CPUView(store: store)
                 case .hardware:
                     HardwareCountersView(store: store)
+                case .gpuAne:
+                    GPUAndANEView(store: store)
                 case .memory:
                     MemoryView(store: store)
                 case .disk:
@@ -146,6 +148,11 @@ struct ContentView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(store.pmu.isActive ? .cyan : .secondary)
                 .monospacedDigit()
+        case .gpuAne:
+            Text(String(format: "%.0f%%", store.gpu.deviceUtilizationPercent))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(store.gpu.deviceUtilizationPercent > 20 ? .yellow : .secondary)
+                .monospacedDigit()
         case .memory:
             Text(String(format: "%.0f%%", store.memory.usedPercent))
                 .font(.system(size: 10, weight: .semibold))
@@ -174,6 +181,7 @@ struct ContentView: View {
         case .overview:  return .accentColor
         case .cpu:       return .blue
         case .hardware:  return .cyan
+        case .gpuAne:    return .yellow
         case .memory:    return .purple
         case .disk:      return .green
         case .network:   return .orange

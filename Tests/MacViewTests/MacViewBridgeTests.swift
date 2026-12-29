@@ -81,4 +81,14 @@ final class MacViewBridgeTests: XCTestCase {
         XCTAssertFalse(dbName.isEmpty)
         print("kpep DB: \(dbName) (\(count) events)")
     }
+
+    func testGPUAndANEBridgeAPIs() {
+        var gpu = mv_gpu_snapshot_t()
+        _ = mv_sample_gpu(&gpu)
+        var gpuProcs = [mv_gpu_proc_t](repeating: mv_gpu_proc_t(), count: Int(MV_MAX_GPU_PROCS))
+        let gProcCount = mv_sample_gpu_processes(&gpuProcs, UInt32(MV_MAX_GPU_PROCS))
+        var ane = mv_ane_info_t()
+        _ = mv_get_ane_info(&ane)
+        print("GPU valid=\(gpu.valid) cores=\(gpu.core_count) gpuProcs=\(gProcCount) ANE available=\(ane.available)")
+    }
 }

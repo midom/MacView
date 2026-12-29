@@ -34,6 +34,7 @@ private struct SampleFrame: Sendable {
     let disk: DiskMetrics
     let network: NetworkMetrics
     let gpu: GPUMetrics
+    let ane: ANEMetrics
     let power: PowerThermalMetrics
     let pmu: HardwarePMUMetrics
     let processes: [ProcessEntry]
@@ -43,12 +44,16 @@ private struct SampleFrame: Sendable {
 /// Non-main-actor background sampler accessed exclusively on its dedicated serial queue.
 private final class BackgroundTelemetrySampler: @unchecked Sendable {
     private var ioreportCtx: OpaquePointer?
+    private var aneInfo = mv_ane_info_t()
     private var prevCPU: mv_cpu_snapshot_t?
     private var prevMem: mv_memory_snapshot_t?
     private var prevDisks: [String: PrevDiskState] = [:]
     private var prevNetIfaces: [String: PrevNetIfaceState] = [:]
     private var prevNetProto: mv_net_protocol_t?
     private var prevProcs: [Int32: PrevProcState] = [:]
+    private var prevGPUProcs: [Int32: UInt64] = [:]
+    private var cachedGPUProcs: [GPUProcessMetric] = []
+    private var cachedGPUProcMap: [Int32: (pct: Double, totalSec: Double)] = [:]
     private var cachedProcEntries: [ProcessEntry] = []
     private var cachedTotalThreads: Int = 0
     private var cachedUserIPC: Double = 0
@@ -66,6 +71,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
         self.cacheLineBytes = Double(cacheLineBytes > 0 ? cacheLineBytes : 128)
         self.pmuClient = pmuClient
         self.ioreportCtx = mv_ioreport_create()
+        _ = mv_get_ane_info(&self.aneInfo)
     }
 
     deinit {
@@ -118,7 +124,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
         let pmuDirect = pmuClient.isDirectRoot
         let pmuStatusMsg = pmuClient.status
 
-        // 8. Processes (throttled to <= ~2 Hz so 0.1s chart mode stays ultra-lightweight!)
+        // 8. Processes & Per-Process GPU usage (throttled to <= ~2 Hz so 0.1s chart mode stays ultra-lightweight!)
         let maxProcs = 1024
         var rawProcs: [mv_process_info_t] = []
         var procCount = 0
@@ -126,6 +132,37 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
         if shouldSampleHeavy {
             rawProcs = [mv_process_info_t](repeating: mv_process_info_t(), count: maxProcs)
             procCount = Int(mv_sample_processes(&rawProcs, UInt32(maxProcs)))
+
+            // Sample per-process GPU time from IOAccelerator AGXDeviceUserClient children
+            var rawGPUProcs = [mv_gpu_proc_t](repeating: mv_gpu_proc_t(), count: Int(MV_MAX_GPU_PROCS))
+            let gCount = Int(mv_sample_gpu_processes(&rawGPUProcs, UInt32(MV_MAX_GPU_PROCS)))
+            var nextPrevGPU: [Int32: UInt64] = [:]
+            var gpuMetricsList: [GPUProcessMetric] = []
+            var gpuMap: [Int32: (pct: Double, totalSec: Double)] = [:]
+            for i in 0..<gCount {
+                let gp = rawGPUProcs[i]
+                var gpuPct = 0.0
+                if let prevNs = prevGPUProcs[gp.pid], gp.accumulated_gpu_time_ns >= prevNs {
+                    gpuPct = min(100.0, (Double(gp.accumulated_gpu_time_ns - prevNs) / (procDt * 1e9)) * 100.0)
+                }
+                nextPrevGPU[gp.pid] = gp.accumulated_gpu_time_ns
+                let totalSec = Double(gp.accumulated_gpu_time_ns) / 1e9
+                gpuMap[gp.pid] = (gpuPct, totalSec)
+                gpuMetricsList.append(GPUProcessMetric(
+                    pid: gp.pid,
+                    name: Self.cStr(gp.name),
+                    api: Self.cStr(gp.api),
+                    gpuPercent: gpuPct,
+                    totalGPUTimeSeconds: totalSec
+                ))
+            }
+            prevGPUProcs = nextPrevGPU
+            cachedGPUProcMap = gpuMap
+            cachedGPUProcs = gpuMetricsList.sorted {
+                if abs($0.gpuPercent - $1.gpuPercent) > 0.05 { return $0.gpuPercent > $1.gpuPercent }
+                return $0.totalGPUTimeSeconds > $1.totalGPUTimeSeconds
+            }
+
             lastProcSampleTime = now
         }
 
@@ -268,6 +305,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                     idleWakeups: p.idle_wakeups
                 )
 
+                let gpuStats = cachedGPUProcMap[p.pid]
                 procEntries.append(ProcessEntry(
                     pid: p.pid,
                     ppid: p.ppid,
@@ -277,6 +315,8 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                     path: Self.cStr(p.path),
                     threads: Int(p.thread_count),
                     cpuPercent: cpuPct,
+                    gpuPercent: gpuStats?.pct ?? 0.0,
+                    gpuTimeSeconds: gpuStats?.totalSec ?? 0.0,
                     memoryFootprintBytes: p.phys_footprint_bytes,
                     rssBytes: p.rss_bytes,
                     virtualBytes: p.virtual_bytes,
@@ -561,19 +601,83 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             }
         }
 
-        // Build GPU & Power Metrics
+        // Build GPU, Neural Engine & Power Metrics
         var newGPU = GPUMetrics()
         newGPU.valid = gpuSnap.valid
         newGPU.model = Self.cStr(gpuSnap.model)
+        newGPU.metalPlugin = Self.cStr(gpuSnap.metal_plugin)
         newGPU.coreCount = Int(gpuSnap.core_count)
         newGPU.deviceUtilizationPercent = gpuSnap.device_utilization_pct
         newGPU.rendererUtilizationPercent = gpuSnap.renderer_utilization_pct
         newGPU.tilerUtilizationPercent = gpuSnap.tiler_utilization_pct
         newGPU.inUseSystemMemoryBytes = gpuSnap.in_use_system_memory_bytes
         newGPU.allocSystemMemoryBytes = gpuSnap.alloc_system_memory_bytes
+        newGPU.recommendedMaxWorkingSetBytes = gpuSnap.recommended_max_working_set_bytes
+        newGPU.allocatedPBSizeBytes = gpuSnap.allocated_pb_size_bytes
+        newGPU.tiledSceneBytes = gpuSnap.tiled_scene_bytes
+        newGPU.splitSceneCount = gpuSnap.split_scene_count
+        newGPU.recoveryCount = gpuSnap.recovery_count
+        newGPU.topProcesses = cachedGPUProcs
+
+        var newANE = ANEMetrics()
+        newANE.available = aneInfo.available
+        newANE.firmwareLoaded = aneInfo.firmware_loaded
+        newANE.isExclaveProxy = aneInfo.is_exclave_proxy
+        newANE.driverName = Self.cStr(aneInfo.driver_name)
+        newANE.matchedName = Self.cStr(aneInfo.matched_name)
+
         if hasIOR {
             newGPU.frequencyMHz = iorSnap.gpu_frequency_mhz
+            newGPU.maxFrequencyMHz = iorSnap.gpu_max_frequency_mhz
             newGPU.activeResidencyPercent = iorSnap.gpu_active_residency_pct
+            newGPU.tempCelsius = iorSnap.gpu_temp_celsius
+            newGPU.agxWatts = iorSnap.gpu_agx_watts
+            newGPU.afrWatts = iorSnap.gpu_afr_watts
+            newGPU.fabricReadBytesPerSec = iorSnap.gpu_fabric_read_bps
+            newGPU.fabricWriteBytesPerSec = iorSnap.gpu_fabric_write_bps
+            newGPU.fabricTotalBytesPerSec = iorSnap.gpu_fabric_total_bps
+            newGPU.dramReadBytesPerSec = iorSnap.gpu_dram_read_bps
+            newGPU.dramWriteBytesPerSec = iorSnap.gpu_dram_write_bps
+            newGPU.dramTotalBytesPerSec = iorSnap.gpu_dram_total_bps
+            newGPU.memLatencyAvgCycles = iorSnap.gpu_mem_latency_avg_cycles
+            newGPU.memLatencyP95Cycles = iorSnap.gpu_mem_latency_p95_cycles
+            newGPU.memInFlightAvg = iorSnap.gpu_mem_inflight_avg
+            newGPU.memInFlightP95 = iorSnap.gpu_mem_inflight_p95
+            newGPU.computeCDMRate = iorSnap.gpu_compute_cdm_rate
+            newGPU.geometryGTPRate = iorSnap.gpu_geometry_gtp_rate
+            newGPU.fragmentFRGRate = iorSnap.gpu_fragment_frg_rate
+            newGPU.totalSubmissionsRate = iorSnap.gpu_total_submissions_rate
+            newGPU.csThrottleDPERate = iorSnap.gpu_cs_throttle_dpe_rate
+            newGPU.throttleTotalRate = iorSnap.gpu_throttle_total_rate
+            newGPU.lostPerfPercent = iorSnap.gpu_lost_perf_pct
+            newGPU.lostPerfReason = Self.cStr(iorSnap.gpu_lost_perf_reason)
+            newGPU.powerZone = Self.cStr(iorSnap.gpu_power_zone)
+            newGPU.uvWarnActive = iorSnap.gpu_uv_warn_active
+            newGPU.restartsDelta = iorSnap.gpu_restarts_delta
+            newGPU.killsDelta = iorSnap.gpu_kills_delta
+            newGPU.hasHWStats = iorSnap.has_gpu_hw_stats
+
+            newANE.hasHWStats = iorSnap.has_ane_hw_stats
+            newANE.fabricL0ReadBytesPerSec = iorSnap.ane_fabric_l0_read_bps
+            newANE.fabricL0WriteBytesPerSec = iorSnap.ane_fabric_l0_write_bps
+            newANE.fabricL1ReadBytesPerSec = iorSnap.ane_fabric_l1_read_bps
+            newANE.fabricL1WriteBytesPerSec = iorSnap.ane_fabric_l1_write_bps
+            newANE.dramL0ReadBytesPerSec = iorSnap.ane_dram_l0_read_bps
+            newANE.dramL0WriteBytesPerSec = iorSnap.ane_dram_l0_write_bps
+            newANE.dramL1ReadBytesPerSec = iorSnap.ane_dram_l1_read_bps
+            newANE.dramL1WriteBytesPerSec = iorSnap.ane_dram_l1_write_bps
+            newANE.socNIUplinkBytesPerSec = iorSnap.ane_soc_ni_uplink_bps
+            newANE.computeEngagementPercent = iorSnap.ane_compute_engagement_pct
+            newANE.powerWatts = iorSnap.ane_watts
+            newANE.vminPercent = iorSnap.ane_vmin_pct
+            newANE.vnomPercent = iorSnap.ane_vnom_pct
+            newANE.vmaxPercent = iorSnap.ane_vmax_pct
+            newANE.vovdPercent = iorSnap.ane_vovd_pct
+            newANE.throttleHWPercent = iorSnap.ane_throttle_hw_pct
+            newANE.throttlePPTPercent = iorSnap.ane_throttle_ppt_pct
+            newANE.throttleClkPercent = iorSnap.ane_throttle_clk_pct
+            newANE.throttleSWPercent = iorSnap.ane_throttle_sw_pct
+            newANE.powerThrottleRate = iorSnap.ane_power_throttle_rate
         }
 
         var newPower = PowerThermalMetrics()
@@ -743,6 +847,17 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             netRxMBs: newNet.rxBytesPerSec / 1e6,
             netTxMBs: newNet.txBytesPerSec / 1e6,
             gpuPercent: newGPU.deviceUtilizationPercent,
+            gpuRendererPercent: newGPU.rendererUtilizationPercent,
+            gpuTilerPercent: newGPU.tilerUtilizationPercent,
+            gpuFabricGBs: newGPU.fabricTotalBytesPerSec / 1e9,
+            gpuDramGBs: newGPU.dramTotalBytesPerSec / 1e9,
+            gpuMemLatencyCyc: newGPU.memLatencyAvgCycles,
+            gpuMemLatencyP95Cyc: newGPU.memLatencyP95Cycles,
+            gpuAgxWatts: newGPU.agxWatts,
+            gpuAfrWatts: newGPU.afrWatts,
+            aneFabricGBs: newANE.totalFabricBytesPerSec / 1e9,
+            aneDramGBs: newANE.totalDRAMBytesPerSec / 1e9,
+            aneEngagementPercent: newANE.computeEngagementPercent,
             packageWatts: newPower.packageWatts,
             cpuWatts: newPower.cpuWatts,
             gpuWatts: newPower.gpuWatts,
@@ -759,6 +874,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             disk: newDisk,
             network: newNet,
             gpu: newGPU,
+            ane: newANE,
             power: newPower,
             pmu: newPMU,
             processes: procEntries,
@@ -787,6 +903,7 @@ final class TelemetryStore: ObservableObject {
     @Published var disk = DiskMetrics()
     @Published var network = NetworkMetrics()
     @Published var gpu = GPUMetrics()
+    @Published var ane = ANEMetrics()
     @Published var power = PowerThermalMetrics()
     @Published var pmu = HardwarePMUMetrics()
     @Published var processes: [ProcessEntry] = []
@@ -879,6 +996,7 @@ final class TelemetryStore: ObservableObject {
             disk: disk,
             network: network,
             gpu: gpu,
+            ane: ane,
             power: power,
             pmu: pmu,
             topProcesses: Array(processes.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(30))
@@ -900,6 +1018,7 @@ final class TelemetryStore: ObservableObject {
                 self.disk = frame.disk
                 self.network = frame.network
                 self.gpu = frame.gpu
+                self.ane = frame.ane
                 self.power = frame.power
                 self.pmu = frame.pmu
                 self.processes = frame.processes

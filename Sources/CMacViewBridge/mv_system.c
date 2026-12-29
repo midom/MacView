@@ -506,49 +506,8 @@ bool mv_sample_network(mv_net_snapshot_t *out) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. GPU & Power Status
+// 6. Power Status (GPU & ANE live in mv_accelerators.m)
 // ---------------------------------------------------------------------------
-
-bool mv_sample_gpu(mv_gpu_snapshot_t *out) {
-    if (!out) return false;
-    memset(out, 0, sizeof(*out));
-
-    io_iterator_t it = 0;
-    kern_return_t kr = IOServiceGetMatchingServices(
-        kIOMainPortDefault,
-        IOServiceMatching("IOAccelerator"),
-        &it
-    );
-    if (kr != KERN_SUCCESS) return false;
-
-    io_object_t obj;
-    while ((obj = IOIteratorNext(it)) != 0) {
-        CFMutableDictionaryRef props = NULL;
-        if (IORegistryEntryCreateCFProperties(obj, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
-            CFStringRef model = (CFStringRef)CFDictionaryGetValue(props, CFSTR("model"));
-            if (model && CFGetTypeID(model) == CFStringGetTypeID()) {
-                cf_str_copy(model, out->model, sizeof(out->model));
-            }
-            uint64_t cores = cf_dict_u64(props, CFSTR("gpu-core-count"));
-            if (cores > 0) out->core_count = (uint32_t)cores;
-
-            CFDictionaryRef perf = (CFDictionaryRef)CFDictionaryGetValue(props, CFSTR("PerformanceStatistics"));
-            if (perf && CFGetTypeID(perf) == CFDictionaryGetTypeID()) {
-                out->device_utilization_pct   = cf_dict_double(perf, CFSTR("Device Utilization %"));
-                out->renderer_utilization_pct = cf_dict_double(perf, CFSTR("Renderer Utilization %"));
-                out->tiler_utilization_pct    = cf_dict_double(perf, CFSTR("Tiler Utilization %"));
-                out->in_use_system_memory_bytes = cf_dict_u64(perf, CFSTR("In use system memory"));
-                out->alloc_system_memory_bytes  = cf_dict_u64(perf, CFSTR("Alloc system memory"));
-                out->valid = true;
-            }
-            CFRelease(props);
-        }
-        IOObjectRelease(obj);
-        if (out->valid) break;
-    }
-    IOObjectRelease(it);
-    return out->valid;
-}
 
 bool mv_sample_power_status(mv_power_status_t *out) {
     if (!out) return false;

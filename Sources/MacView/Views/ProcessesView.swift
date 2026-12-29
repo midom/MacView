@@ -5,6 +5,7 @@ enum ProcessFilter: String, CaseIterable, Identifiable {
     case all = "All Processes"
     case mine = "My Processes"
     case active = "Active CPU"
+    case gpuActive = "GPU Active"
     case highIPC = "Hardware IPC"
     case diskIO = "Disk I/O"
 
@@ -35,6 +36,8 @@ struct ProcessesView: View {
             list = list.filter { $0.uid == currentUID }
         case .active:
             list = list.filter { $0.cpuPercent >= 0.1 }
+        case .gpuActive:
+            list = list.filter { $0.gpuPercent >= 0.1 || $0.gpuTimeSeconds > 1.0 }
         case .highIPC:
             list = list.filter { $0.ipc > 0 }
         case .diskIO:
@@ -136,6 +139,17 @@ struct ProcessesView: View {
                 }
                 .width(min: 58, ideal: 68)
 
+                TableColumn("GPU %", value: \.gpuPercent) { p in
+                    let label = p.gpuPercent >= 0.1 ? String(format: "%.1f%%", p.gpuPercent) : (p.gpuTimeSeconds > 0 ? "0.0%" : "—")
+                    let color: Color = p.gpuPercent > 20 ? .orange : (p.gpuPercent >= 0.1 ? .yellow : .secondary)
+                    let weight: Font.Weight = p.gpuPercent >= 1.0 ? .semibold : .regular
+                    Text(label)
+                        .font(.system(size: 11, weight: weight))
+                        .foregroundColor(color)
+                        .monospacedDigit()
+                }
+                .width(min: 54, ideal: 64)
+
                 TableColumn("IPC", value: \.ipc) { p in
                     let label = p.ipc > 0 ? String(format: "%.2f", p.ipc) : "—"
                     let color: Color = p.ipc > 0 ? .cyan : .secondary
@@ -146,15 +160,6 @@ struct ProcessesView: View {
                         .monospacedDigit()
                 }
                 .width(min: 50, ideal: 58)
-
-                TableColumn("Instr/s", value: \.instructionsPerSec) { p in
-                    let label = p.instructionsPerSec > 0 ? Formatters.countRate(p.instructionsPerSec) : "—"
-                    Text(label)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
-                }
-                .width(min: 70, ideal: 82)
 
                 TableColumn("Memory", value: \.effectiveMemoryBytes) { p in
                     Text(Formatters.bytes(p.effectiveMemoryBytes))
@@ -246,7 +251,8 @@ struct ProcessesView: View {
                 inspectorStat("Virtual", Formatters.bytes(p.virtualBytes))
                 inspectorStat("Wired", Formatters.bytes(p.wiredBytes))
                 inspectorStat("Live IPC", p.ipc > 0 ? String(format: "%.2f", p.ipc) : "—")
-                inspectorStat("Total Inst", p.totalInstructions > 0 ? String(format: "%.2fB", Double(p.totalInstructions) / 1e9) : "—")
+                inspectorStat("Instr/s", p.instructionsPerSec > 0 ? Formatters.countRate(p.instructionsPerSec) : "—")
+                inspectorStat("GPU Time", p.gpuTimeSeconds > 0 ? String(format: "%.1fs", p.gpuTimeSeconds) : "—")
                 inspectorStat("Total Disk R/W", "\(Formatters.bytes(p.totalDiskReadBytes)) / \(Formatters.bytes(p.totalDiskWriteBytes))")
                 inspectorStat("Pageins", "\(p.pageins)")
             }

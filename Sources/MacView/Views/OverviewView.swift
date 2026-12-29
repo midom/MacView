@@ -180,6 +180,10 @@ struct OverviewView: View {
                 // Bottom row: GPU + Power + Top Processes
                 HStack(alignment: .top, spacing: 12) {
                     SectionCard(title: "GPU & Power Telemetry", subtitle: store.gpu.model.isEmpty ? "Integrated Apple GPU" : store.gpu.model, icon: "bolt.fill", accent: .yellow) {
+                        Button("Details") { selectedSection = .gpuAne }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11))
+                    } content: {
                         VStack(spacing: 10) {
                             if store.gpu.valid {
                                 VStack(alignment: .leading, spacing: 4) {

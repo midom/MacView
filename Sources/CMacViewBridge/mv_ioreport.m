@@ -76,6 +76,24 @@ static bool smc_read_watts(io_connect_t conn, const char *key, double *out_watts
     return false;
 }
 
+static double smc_read_gpu_temp(io_connect_t conn) {
+    if (!conn) return 0.0;
+    const char *keys[] = {
+        "Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0f", "Tg0j", "Tg0n", "Tg0p",
+        "Tg1b", "Tg1f", "Tg1j", "Tg1p", "TG0P", NULL
+    };
+    double sum = 0.0;
+    int count = 0;
+    for (int i = 0; keys[i]; i++) {
+        double v = 0.0;
+        if (smc_read_watts(conn, keys[i], &v) && v >= 10.0 && v <= 130.0) {
+            sum += v;
+            count++;
+        }
+    }
+    return count > 0 ? (sum / (double)count) : 0.0;
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic libIOReport.dylib bindings
 // ---------------------------------------------------------------------------
@@ -339,6 +357,68 @@ static bool eval_pmp_histogram(
     return false;
 }
 
+// Compute weighted average AND p95 of a PMP0 fmt=2 numeric/unit histogram
+// (e.g. Mem Latency "64Cyc".."4096Cyc", #Mem Trans "16".."1024", Fast-Die CE "0%".."100%").
+static bool eval_pmp_distribution(
+    struct mv_ioreport_ctx *ctx,
+    CFDictionaryRef ch,
+    const char *unit_suffix,
+    double *out_avg,
+    double *out_p95,
+    int64_t *out_total
+) {
+    int32_t sc = ctx->getStateCount(ch);
+    if (sc <= 0) return false;
+
+    double vals[128];
+    int64_t hits[128];
+    int n = 0;
+    double prev_bound = 0.0;
+    double sum_weighted = 0.0;
+    int64_t total = 0;
+
+    for (int32_t i = 0; i < sc && n < 128; i++) {
+        CFStringRef sn = ctx->getStateName(ch, i);
+        char sbuf[48] = {0};
+        if (sn) CFStringGetCString(sn, sbuf, sizeof(sbuf), kCFStringEncodingUTF8);
+        double upper = 0.0;
+        if (!parse_bucket_upper_bound(sbuf, unit_suffix, &upper)) continue;
+        int64_t h = ctx->getStateResidency(ch, i);
+        double mid = (n == 0 && upper == 0.0) ? 0.0 : (0.5 * (prev_bound + upper));
+        vals[n] = mid;
+        hits[n] = h > 0 ? h : 0;
+        if (hits[n] > 0) {
+            sum_weighted += (double)hits[n] * mid;
+            total += hits[n];
+        }
+        prev_bound = upper;
+        n++;
+    }
+
+    if (out_total) *out_total = total;
+    if (total <= 0) {
+        if (out_avg) *out_avg = 0.0;
+        if (out_p95) *out_p95 = 0.0;
+        return false;
+    }
+
+    if (out_avg) *out_avg = sum_weighted / (double)total;
+    if (out_p95) {
+        double target = 0.95 * (double)total;
+        int64_t acc = 0;
+        double p95v = vals[n - 1];
+        for (int i = 0; i < n; i++) {
+            acc += hits[i];
+            if ((double)acc >= target) {
+                p95v = vals[i];
+                break;
+            }
+        }
+        *out_p95 = p95v;
+    }
+    return true;
+}
+
 mv_ioreport_ctx_t *mv_ioreport_create(void) {
     mv_ioreport_ctx_t *ctx = (mv_ioreport_ctx_t *)calloc(1, sizeof(mv_ioreport_ctx_t));
     if (!ctx) return NULL;
@@ -382,6 +462,7 @@ mv_ioreport_ctx_t *mv_ioreport_create(void) {
         "PMP0",
         "PMP1",
         "PMP",
+        "SoC Stats",
         "AMC Stats",
         "DCS",
         "DRAM",
@@ -475,6 +556,7 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
             out->smc_compute_watts = phpc;
             has_smc_power = true;
         }
+        out->gpu_temp_celsius = smc_read_gpu_temp(ctx->smc_conn);
     }
 
     if (!ctx->sub || !ctx->subbed_channels) {
@@ -522,11 +604,27 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     __block bool saw_any = false;
     // Energy Model accumulators (M1–M4 direct mJ/uJ/nJ counters)
     __block double em_cpu_w = 0.0, em_gpu_w = 0.0, em_ane_w = 0.0, em_dram_w = 0.0;
-    // PMP0 Energy histogram accumulators (M5+ fallback when Energy Model CPU Energy == 0)
+    // PMP0 Energy histogram accumulators (order-independent: sum(avgW * events) / pmp_ref_events)
     __block int64_t pmp_ref_events = 0;
     __block double pmp_cpu_weighted_sum = 0.0;
-    __block double pmp_gpu_weighted_sum = 0.0;
+    __block double pmp_agx_weighted_sum = 0.0;
+    __block double pmp_agx_afr_weighted_sum = 0.0;
     __block bool has_pmp_energy = false;
+
+    // GPU & ANE order-independent BW accumulators (sum(avgGBs * events), normalized by pmp_ref_events)
+    __block double gpu_af_rd_ws = 0.0, gpu_af_wr_ws = 0.0, gpu_af_tot_ws = 0.0;
+    __block double gpu_dcs_rd_ws = 0.0, gpu_dcs_wr_ws = 0.0, gpu_dcs_tot_ws = 0.0;
+    __block double ane_af_l0_rd_ws = 0.0, ane_af_l0_wr_ws = 0.0;
+    __block double ane_af_l1_rd_ws = 0.0, ane_af_l1_wr_ws = 0.0;
+    __block double ane_dcs_l0_rd_ws = 0.0, ane_dcs_l0_wr_ws = 0.0;
+    __block double ane_dcs_l1_rd_ws = 0.0, ane_dcs_l1_wr_ws = 0.0;
+    __block double ane_ni_up_ws = 0.0;
+    __block double ane_ce_ws = 0.0;
+
+    // GPU engine submission & throttler counters
+    __block int64_t gpu_cdm_sum = 0, gpu_gtp_sum = 0, gpu_frg_sum = 0, gpu_tot_sub = 0;
+    __block int64_t gpu_cs_dpe = 0, gpu_thr_tot = 0;
+    __block int64_t ane_pwrs_throt = 0;
 
     // Simple counter DRAM BW (M1–M4 AMC Stats)
     __block double simple_dram_rd_bps = 0.0, simple_dram_wr_bps = 0.0, simple_dram_tot_bps = 0.0;
@@ -536,7 +634,7 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     __block double amcc_wr_floor = 1.0, amcc_wr_above = 0.0;
     __block double amcc_tot_floor = 1.0, amcc_tot_above = 0.0;
     __block bool has_amcc = false;
-    __block double client_rd_gbs = 0.0, client_wr_gbs = 0.0;
+    __block double client_rd_ws = 0.0, client_wr_ws = 0.0;
     __block bool has_client_bw = false;
 
     ctx->iterate(delta, ^int(CFDictionaryRef ch) {
@@ -582,20 +680,42 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
                     strncmp(name, "ECPU", 4) == 0 || strncmp(name, "PCPU", 4) == 0) {
                     pmp_cpu_weighted_sum += avgW * (double)events;
                     has_pmp_energy = true;
-                } else if (strncmp(name, "AGX", 3) == 0) {
-                    pmp_gpu_weighted_sum += avgW * (double)events;
+                } else if (strcmp(name, "AGX") == 0) {
+                    pmp_agx_weighted_sum += avgW * (double)events;
+                    has_pmp_energy = true;
+                } else if (strcmp(name, "AGX AFR") == 0) {
+                    pmp_agx_afr_weighted_sum += avgW * (double)events;
                     has_pmp_energy = true;
                 }
             }
             return 0;
         }
 
-        // --- 3. PMP0 / PMP DCS BW Histograms (M5+ Hardware DRAM Bandwidth!) ---
+        // --- 3A. PMP0 / PMP AF BW (Apple Fabric BW for GPU AGX & ANE L0/L1) ---
+        if (strncmp(group, "PMP", 3) == 0 && strcmp(subgroup, "AF BW") == 0 && fmt == 2) {
+            double avgGBs = 0.0;
+            int64_t events = 0;
+            if (eval_pmp_histogram(ctx, ch, "GB/s", &avgGBs, &events, NULL, NULL) && events > 0) {
+                if (events > pmp_ref_events) pmp_ref_events = events;
+                double ws = avgGBs * (double)events;
+                if (strcmp(name, "AGX RD") == 0)         { gpu_af_rd_ws = ws; out->has_gpu_hw_stats = true; }
+                else if (strcmp(name, "AGX WR") == 0)    { gpu_af_wr_ws = ws; out->has_gpu_hw_stats = true; }
+                else if (strcmp(name, "AGX RD+WR") == 0) { gpu_af_tot_ws = ws; out->has_gpu_hw_stats = true; }
+                else if (strcmp(name, "ANE L0 RD") == 0) { ane_af_l0_rd_ws = ws; out->has_ane_hw_stats = true; }
+                else if (strcmp(name, "ANE L0 WR") == 0) { ane_af_l0_wr_ws = ws; out->has_ane_hw_stats = true; }
+                else if (strcmp(name, "ANE L1 RD") == 0) { ane_af_l1_rd_ws = ws; out->has_ane_hw_stats = true; }
+                else if (strcmp(name, "ANE L1 WR") == 0) { ane_af_l1_wr_ws = ws; out->has_ane_hw_stats = true; }
+            }
+            return 0;
+        }
+
+        // --- 3B. PMP0 / PMP DCS BW Histograms (M5+ Hardware DRAM Bandwidth!) ---
         if (strncmp(group, "PMP", 3) == 0 && strcmp(subgroup, "DCS BW") == 0 && fmt == 2) {
             double avgGBs = 0.0, floorFrac = 1.0, aboveContrib = 0.0;
             int64_t events = 0;
             if (eval_pmp_histogram(ctx, ch, "GB/s", &avgGBs, &events, &floorFrac, &aboveContrib) && events > 0) {
                 if (events > pmp_ref_events) pmp_ref_events = events;
+                double ws = avgGBs * (double)events;
 
                 if (strcmp(name, "AMCC RD") == 0) {
                     amcc_rd_floor = floorFrac;
@@ -609,25 +729,139 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
                     amcc_tot_floor = floorFrac;
                     amcc_tot_above = aboveContrib;
                     has_amcc = true;
-                } else if (strstr(name, "RT ") == NULL && strstr(name, "RD+WR") == NULL) {
-                    double duty = (pmp_ref_events > 0) ? fmin(1.0, (double)events / (double)pmp_ref_events) : 1.0;
-                    double effGBs = avgGBs * duty;
-                    if (strstr(name, " RD") != NULL) {
-                        client_rd_gbs += effGBs;
-                        has_client_bw = true;
-                    } else if (strstr(name, " WR") != NULL) {
-                        client_wr_gbs += effGBs;
-                        has_client_bw = true;
+                } else {
+                    // Capture GPU & ANE specific DRAM bandwidth
+                    if (strcmp(name, "AGX RD") == 0)         { gpu_dcs_rd_ws = ws; out->has_gpu_hw_stats = true; }
+                    else if (strcmp(name, "AGX WR") == 0)    { gpu_dcs_wr_ws = ws; out->has_gpu_hw_stats = true; }
+                    else if (strcmp(name, "AGX RD+WR") == 0) { gpu_dcs_tot_ws = ws; out->has_gpu_hw_stats = true; }
+                    else if (strcmp(name, "ANE L0 RD") == 0) { ane_dcs_l0_rd_ws = ws; out->has_ane_hw_stats = true; }
+                    else if (strcmp(name, "ANE L0 WR") == 0) { ane_dcs_l0_wr_ws = ws; out->has_ane_hw_stats = true; }
+                    else if (strcmp(name, "ANE L1 RD") == 0) { ane_dcs_l1_rd_ws = ws; out->has_ane_hw_stats = true; }
+                    else if (strcmp(name, "ANE L1 WR") == 0) { ane_dcs_l1_wr_ws = ws; out->has_ane_hw_stats = true; }
+
+                    if (strstr(name, "RT ") == NULL && strstr(name, "RD+WR") == NULL) {
+                        if (strstr(name, " RD") != NULL) {
+                            client_rd_ws += ws;
+                            has_client_bw = true;
+                        } else if (strstr(name, " WR") != NULL) {
+                            client_wr_ws += ws;
+                            has_client_bw = true;
+                        }
+                        if (out->bw_channel_count < MV_MAX_BW_CHANNELS && ws > 0) {
+                            mv_bw_channel_t *bc = &out->bw_channels[out->bw_channel_count++];
+                            strncpy(bc->group, group, sizeof(bc->group) - 1);
+                            strncpy(bc->subgroup, subgroup, sizeof(bc->subgroup) - 1);
+                            strncpy(bc->name, name, sizeof(bc->name) - 1);
+                            strncpy(bc->unit, "GB/s", sizeof(bc->unit) - 1);
+                            // Temporarily store weighted sum; normalized by pmp_ref_events after iterate
+                            bc->rate_per_sec = ws;
+                            bc->raw_delta = (double)events;
+                        }
                     }
-                    if (out->bw_channel_count < MV_MAX_BW_CHANNELS && effGBs >= 0.01) {
-                        mv_bw_channel_t *bc = &out->bw_channels[out->bw_channel_count++];
-                        strncpy(bc->group, group, sizeof(bc->group) - 1);
-                        strncpy(bc->subgroup, subgroup, sizeof(bc->subgroup) - 1);
-                        strncpy(bc->name, name, sizeof(bc->name) - 1);
-                        strncpy(bc->unit, "GB/s", sizeof(bc->unit) - 1);
-                        bc->rate_per_sec = effGBs;
-                        bc->raw_delta = (double)events;
+                }
+            }
+            return 0;
+        }
+
+        // --- 3C. PMP0 AGX Memory Latency & In-Flight Transactions ---
+        if (strncmp(group, "PMP", 3) == 0 && strcmp(subgroup, "AGX") == 0 && fmt == 2) {
+            double avg = 0.0, p95 = 0.0;
+            int64_t total = 0;
+            if (strcmp(name, "Mem Latency") == 0) {
+                if (eval_pmp_distribution(ctx, ch, "Cyc", &avg, &p95, &total) && total > 0) {
+                    out->gpu_mem_latency_avg_cycles = avg;
+                    out->gpu_mem_latency_p95_cycles = p95;
+                    out->has_gpu_hw_stats = true;
+                }
+            } else if (strcmp(name, "#Mem Trans") == 0) {
+                if (eval_pmp_distribution(ctx, ch, "", &avg, &p95, &total) && total > 0) {
+                    out->gpu_mem_inflight_avg = avg;
+                    out->gpu_mem_inflight_p95 = p95;
+                    out->has_gpu_hw_stats = true;
+                }
+            }
+            return 0;
+        }
+
+        // --- 3D. PMP0 ANE Compute Engagement (Fast-Die CE), SOC-NI Uplink, SOC Floor & PWRS Throttles ---
+        if (strncmp(group, "PMP", 3) == 0) {
+            if (strcmp(subgroup, "Fast-Die CE") == 0 && strncmp(name, "ANE", 3) == 0 && fmt == 2) {
+                double avgPct = 0.0;
+                int64_t events = 0;
+                if (eval_pmp_distribution(ctx, ch, "%", &avgPct, NULL, &events)) {
+                    out->has_ane_hw_stats = true;
+                    if (events > 0) {
+                        if (events > pmp_ref_events) pmp_ref_events = events;
+                        ane_ce_ws += avgPct * (double)events;
                     }
+                }
+                return 0;
+            }
+            if (strcmp(subgroup, "SOC-NI Util BW") == 0 && str_contains_ci(name, "ANE") && fmt == 2) {
+                double avgGBs = 0.0;
+                int64_t events = 0;
+                if (eval_pmp_histogram(ctx, ch, "GB/s", &avgGBs, &events, NULL, NULL) && events > 0) {
+                    if (events > pmp_ref_events) pmp_ref_events = events;
+                    ane_ni_up_ws += avgGBs * (double)events;
+                    out->has_ane_hw_stats = true;
+                }
+                return 0;
+            }
+            if (strcmp(subgroup, "SOC Floor") == 0 && strcmp(name, "ANE") == 0 && fmt == 2) {
+                int32_t sc = ctx->getStateCount(ch);
+                int64_t tot = 0, vmin = 0, vnom = 0, vmax = 0, vovd = 0;
+                for (int32_t i = 0; i < sc; i++) {
+                    int64_t r = ctx->getStateResidency(ch, i);
+                    if (r < 0) r = 0;
+                    tot += r;
+                    CFStringRef sn = ctx->getStateName(ch, i);
+                    char sbuf[32] = {0};
+                    if (sn) CFStringGetCString(sn, sbuf, sizeof(sbuf), kCFStringEncodingUTF8);
+                    if (strcmp(sbuf, "VMIN") == 0) vmin += r;
+                    else if (strcmp(sbuf, "VNOM") == 0) vnom += r;
+                    else if (strcmp(sbuf, "VMAX") == 0) vmax += r;
+                    else if (strncmp(sbuf, "VOVD", 4) == 0) vovd += r;
+                }
+                out->has_ane_hw_stats = true;
+                if (tot > 0) {
+                    out->ane_vmin_pct = 100.0 * (double)vmin / (double)tot;
+                    out->ane_vnom_pct = 100.0 * (double)vnom / (double)tot;
+                    out->ane_vmax_pct = 100.0 * (double)vmax / (double)tot;
+                    out->ane_vovd_pct = 100.0 * (double)vovd / (double)tot;
+                }
+                return 0;
+            }
+            if ((strcmp(subgroup, "PWRS0") == 0 || strcmp(subgroup, "PWRS1") == 0) &&
+                strcmp(name, "THROT-ANE-SUM") == 0 && fmt == 1) {
+                int64_t val = ctx->getSimpleInt(ch, 0);
+                if (val > 0) ane_pwrs_throt += val;
+                out->has_ane_hw_stats = true;
+                return 0;
+            }
+        }
+
+        // --- 3E. SoC Stats ANE Hardware Throttling Events ---
+        if (strcmp(group, "SoC Stats") == 0 && strcmp(subgroup, "Events") == 0 &&
+            strncmp(name, "ANE_THROTTLE_", 13) == 0 && fmt == 2) {
+            int32_t sc = ctx->getStateCount(ch);
+            int64_t tot = 0, act = 0;
+            for (int32_t i = 0; i < sc; i++) {
+                int64_t r = ctx->getStateResidency(ch, i);
+                if (r < 0) r = 0;
+                tot += r;
+                CFStringRef sn = ctx->getStateName(ch, i);
+                char sbuf[32] = {0};
+                if (sn) CFStringGetCString(sn, sbuf, sizeof(sbuf), kCFStringEncodingUTF8);
+                if (strcmp(sbuf, "ACT") == 0) act += r;
+            }
+            out->has_ane_hw_stats = true;
+            if (tot > 0) {
+                double pct = 100.0 * (double)act / (double)tot;
+                if (strcmp(name, "ANE_THROTTLE_HW_TRIG") == 0) out->ane_throttle_hw_pct = pct;
+                else if (strcmp(name, "ANE_THROTTLE_PPT_TRIG") == 0) out->ane_throttle_ppt_pct = pct;
+                else if (strcmp(name, "ANE_THROTTLE_SW_TRIG") == 0) out->ane_throttle_sw_pct = pct;
+                else if (strcmp(name, "ANE_THROTTLE_ADCLK_TRIG") == 0 || strcmp(name, "ANE_THROTTLE_DITHER_TRIG") == 0) {
+                    if (pct > out->ane_throttle_clk_pct) out->ane_throttle_clk_pct = pct;
                 }
             }
             return 0;
@@ -636,7 +870,6 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
         // --- 4. CPU Stats (Cluster Performance States -> Frequency & Active %) ---
         if (strcmp(group, "CPU Stats") == 0 && fmt == 2 &&
             str_contains_ci(subgroup, "Complex Performance States")) {
-            // Skip auxiliary power-management / idle shadow channels (PCPM, MCPM*, *_IDLE)
             if (strstr(name, "IDLE") != NULL || strncmp(name, "PCPM", 4) == 0 || strncmp(name, "MCPM", 4) == 0) {
                 return 0;
             }
@@ -681,38 +914,130 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
             return 0;
         }
 
-        // --- 5. GPU Stats (GPU Performance States) ---
-        if (strcmp(group, "GPU Stats") == 0 && fmt == 2 &&
-            str_contains_ci(subgroup, "GPU Performance States") &&
-            str_contains_ci(name, "GPUPH")) {
-            int32_t sc = ctx->getStateCount(ch);
-            int64_t total_res = 0, active_res = 0;
-            double weighted_mhz = 0.0;
-            int32_t active_idx = 0;
-            const dvfm_table_t *dvfm = find_dvfm_for_channel(ctx, name, true);
+        // --- 5. GPU Stats (P-states, Engine Queues, Throttlers, Lost Perf, Restarts) ---
+        if (strcmp(group, "GPU Stats") == 0) {
+            if (fmt == 2 && str_contains_ci(subgroup, "GPU Performance States") && str_contains_ci(name, "GPUPH")) {
+                int32_t sc = ctx->getStateCount(ch);
+                int64_t total_res = 0, active_res = 0;
+                double weighted_mhz = 0.0, max_mhz = 0.0;
+                int32_t active_idx = 0;
+                const dvfm_table_t *dvfm = find_dvfm_for_channel(ctx, name, true);
 
-            for (int32_t i = 0; i < sc; i++) {
-                int64_t res = ctx->getStateResidency(ch, i);
-                if (res < 0) res = 0;
-                total_res += res;
+                for (int32_t i = 0; i < sc; i++) {
+                    int64_t res = ctx->getStateResidency(ch, i);
+                    if (res < 0) res = 0;
+                    total_res += res;
 
-                CFStringRef sn = ctx->getStateName(ch, i);
-                char sbuf[48] = {0};
-                if (sn) CFStringGetCString(sn, sbuf, sizeof(sbuf), kCFStringEncodingUTF8);
+                    CFStringRef sn = ctx->getStateName(ch, i);
+                    char sbuf[48] = {0};
+                    if (sn) CFStringGetCString(sn, sbuf, sizeof(sbuf), kCFStringEncodingUTF8);
 
-                double mhz = 0.0;
-                if (parse_state_freq_mhz(sbuf, active_idx, dvfm, &mhz)) {
-                    active_res += res;
-                    weighted_mhz += (double)res * mhz;
-                    active_idx++;
-                } else if (!(str_contains_ci(sbuf, "IDLE") || str_contains_ci(sbuf, "OFF") || str_contains_ci(sbuf, "DOWN"))) {
-                    active_res += res;
-                    active_idx++;
+                    double mhz = 0.0;
+                    if (parse_state_freq_mhz(sbuf, active_idx, dvfm, &mhz)) {
+                        active_res += res;
+                        weighted_mhz += (double)res * mhz;
+                        if (mhz > max_mhz) max_mhz = mhz;
+                        active_idx++;
+                    } else if (!(str_contains_ci(sbuf, "IDLE") || str_contains_ci(sbuf, "OFF") || str_contains_ci(sbuf, "DOWN"))) {
+                        active_res += res;
+                        active_idx++;
+                    }
                 }
+                if (total_res > 0) {
+                    out->gpu_active_residency_pct = 100.0 * (double)active_res / (double)total_res;
+                    out->gpu_frequency_mhz = active_res > 0 ? (weighted_mhz / (double)active_res) : 0.0;
+                    out->gpu_max_frequency_mhz = max_mhz;
+                    out->has_gpu_hw_stats = true;
+                }
+                return 0;
             }
-            if (total_res > 0) {
-                out->gpu_active_residency_pct = 100.0 * (double)active_res / (double)total_res;
-                out->gpu_frequency_mhz = active_res > 0 ? (weighted_mhz / (double)active_res) : 0.0;
+            if (fmt == 1 && strcmp(subgroup, "CDM vChannel Usage") == 0 && strncmp(name, "Channel ", 8) == 0) {
+                int64_t v = ctx->getSimpleInt(ch, 0);
+                if (v > 0) gpu_cdm_sum += v;
+                out->has_gpu_hw_stats = true;
+                return 0;
+            }
+            if (fmt == 1 && strcmp(subgroup, "GTP vChannel Usage") == 0 && strncmp(name, "Channel ", 8) == 0) {
+                int64_t v = ctx->getSimpleInt(ch, 0);
+                if (v > 0) gpu_gtp_sum += v;
+                out->has_gpu_hw_stats = true;
+                return 0;
+            }
+            if (fmt == 1 && strcmp(subgroup, "FRG vChannel Usage") == 0 && strncmp(name, "Channel ", 8) == 0) {
+                int64_t v = ctx->getSimpleInt(ch, 0);
+                if (v > 0) gpu_frg_sum += v;
+                out->has_gpu_hw_stats = true;
+                return 0;
+            }
+            if (fmt == 1 && strcmp(subgroup, "UMA Allocation Size Stats") == 0 && strcmp(name, "Total submissions") == 0) {
+                int64_t v = ctx->getSimpleInt(ch, 0);
+                if (v > 0) gpu_tot_sub += v;
+                out->has_gpu_hw_stats = true;
+                return 0;
+            }
+            if (fmt == 1 && strcmp(subgroup, "CS Throttler Counters") == 0 && strcmp(name, "CS Throttle Counter DPE") == 0) {
+                int64_t v = ctx->getSimpleInt(ch, 0);
+                if (v > 0) gpu_cs_dpe += v;
+                out->has_gpu_hw_stats = true;
+                return 0;
+            }
+            if (fmt == 1 && strcmp(subgroup, "GPU Throttler Counters") == 0 && strcmp(name, "Throttle Counter Total") == 0) {
+                int64_t v = ctx->getSimpleInt(ch, 0);
+                if (v > 0) gpu_thr_tot += v;
+                out->has_gpu_hw_stats = true;
+                return 0;
+            }
+            if (fmt == 1 && strcmp(subgroup, "UV Warn State") == 0 && strcmp(name, "UVWarn Active") == 0) {
+                if (ctx->getSimpleInt(ch, 0) > 0) out->gpu_uv_warn_active = true;
+                return 0;
+            }
+            if (fmt == 1 && strcmp(subgroup, "Issue Counts") == 0) {
+                int64_t v = ctx->getSimpleInt(ch, 0);
+                if (v > 0) {
+                    if (strcmp(name, "Total Restarts") == 0) out->gpu_restarts_delta += (uint64_t)v;
+                    else if (strstr(name, "Kill Count") != NULL) out->gpu_kills_delta += (uint64_t)v;
+                }
+                return 0;
+            }
+            if (fmt == 2 && str_contains_ci(subgroup, "Lost Performance Reason Code")) {
+                int32_t sc = ctx->getStateCount(ch);
+                int64_t tot = 0, none_res = 0, top_non_none = 0;
+                char top_name[32] = "NONE";
+                for (int32_t i = 0; i < sc; i++) {
+                    int64_t r = ctx->getStateResidency(ch, i);
+                    if (r < 0) r = 0;
+                    tot += r;
+                    CFStringRef sn = ctx->getStateName(ch, i);
+                    char sbuf[32] = {0};
+                    if (sn) CFStringGetCString(sn, sbuf, sizeof(sbuf), kCFStringEncodingUTF8);
+                    if (strcmp(sbuf, "NONE") == 0) {
+                        none_res += r;
+                    } else if (r > top_non_none) {
+                        top_non_none = r;
+                        strncpy(top_name, sbuf, sizeof(top_name) - 1);
+                    }
+                }
+                if (tot > 0) {
+                    out->gpu_lost_perf_pct = 100.0 * (double)(tot - none_res) / (double)tot;
+                    strncpy(out->gpu_lost_perf_reason, top_non_none > 0 ? top_name : "NONE", sizeof(out->gpu_lost_perf_reason) - 1);
+                    out->has_gpu_hw_stats = true;
+                }
+                return 0;
+            }
+            if (fmt == 2 && str_contains_ci(subgroup, "Power Zone Residency")) {
+                int32_t sc = ctx->getStateCount(ch);
+                int64_t best = 0;
+                char best_name[32] = "NO_ZONE";
+                for (int32_t i = 0; i < sc; i++) {
+                    int64_t r = ctx->getStateResidency(ch, i);
+                    if (r > best) {
+                        best = r;
+                        CFStringRef sn = ctx->getStateName(ch, i);
+                        if (sn) CFStringGetCString(sn, best_name, sizeof(best_name), kCFStringEncodingUTF8);
+                    }
+                }
+                strncpy(out->gpu_power_zone, best_name, sizeof(out->gpu_power_zone) - 1);
+                return 0;
             }
             return 0;
         }
@@ -740,27 +1065,68 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
 
     CFRelease(delta);
 
+    // Normalize order-independent PMP0 weighted sums by pmp_ref_events
+    double refDiv = (pmp_ref_events > 0) ? (double)pmp_ref_events : 1.0;
+
+    // Normalize bw_channels stored temporarily as weighted sums
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < out->bw_channel_count; i++) {
+        double gbs = out->bw_channels[i].rate_per_sec / refDiv;
+        if (gbs >= 0.005) {
+            out->bw_channels[kept] = out->bw_channels[i];
+            out->bw_channels[kept].rate_per_sec = gbs;
+            kept++;
+        }
+    }
+    out->bw_channel_count = kept;
+
+    // Finalize GPU Hardware Metrics
+    out->gpu_agx_watts = (pmp_ref_events > 0) ? (pmp_agx_weighted_sum / refDiv) : 0.0;
+    out->gpu_afr_watts = (pmp_ref_events > 0) ? (pmp_agx_afr_weighted_sum / refDiv) : 0.0;
+    out->gpu_fabric_read_bps  = (gpu_af_rd_ws / refDiv) * 1e9;
+    out->gpu_fabric_write_bps = (gpu_af_wr_ws / refDiv) * 1e9;
+    out->gpu_fabric_total_bps = fmax((gpu_af_tot_ws / refDiv) * 1e9, out->gpu_fabric_read_bps + out->gpu_fabric_write_bps);
+    out->gpu_dram_read_bps    = (gpu_dcs_rd_ws / refDiv) * 1e9;
+    out->gpu_dram_write_bps   = (gpu_dcs_wr_ws / refDiv) * 1e9;
+    out->gpu_dram_total_bps   = fmax((gpu_dcs_tot_ws / refDiv) * 1e9, out->gpu_dram_read_bps + out->gpu_dram_write_bps);
+    out->gpu_compute_cdm_rate       = (double)gpu_cdm_sum / dt;
+    out->gpu_geometry_gtp_rate      = (double)gpu_gtp_sum / dt;
+    out->gpu_fragment_frg_rate      = (double)gpu_frg_sum / dt;
+    out->gpu_total_submissions_rate = (double)gpu_tot_sub / dt;
+    out->gpu_cs_throttle_dpe_rate   = (double)gpu_cs_dpe / dt;
+    out->gpu_throttle_total_rate    = (double)gpu_thr_tot / dt;
+
+    // Finalize ANE Hardware Metrics
+    out->ane_fabric_l0_read_bps  = (ane_af_l0_rd_ws / refDiv) * 1e9;
+    out->ane_fabric_l0_write_bps = (ane_af_l0_wr_ws / refDiv) * 1e9;
+    out->ane_fabric_l1_read_bps  = (ane_af_l1_rd_ws / refDiv) * 1e9;
+    out->ane_fabric_l1_write_bps = (ane_af_l1_wr_ws / refDiv) * 1e9;
+    out->ane_dram_l0_read_bps    = (ane_dcs_l0_rd_ws / refDiv) * 1e9;
+    out->ane_dram_l0_write_bps   = (ane_dcs_l0_wr_ws / refDiv) * 1e9;
+    out->ane_dram_l1_read_bps    = (ane_dcs_l1_rd_ws / refDiv) * 1e9;
+    out->ane_dram_l1_write_bps   = (ane_dcs_l1_wr_ws / refDiv) * 1e9;
+    out->ane_soc_ni_uplink_bps   = (ane_ni_up_ws / refDiv) * 1e9;
+    out->ane_compute_engagement_pct = (pmp_ref_events > 0) ? fmin(100.0, ane_ce_ws / refDiv) : 0.0;
+    out->ane_power_throttle_rate = (double)ane_pwrs_throt / dt;
+
     // --- Reconcile Power (Watts) cleanly across M1-M4 (Energy Model) & M5+ (AppleSMC + PMP0) ---
+    double pmp_gpu_total_w = out->gpu_agx_watts + out->gpu_afr_watts;
     if (em_cpu_w > 0.0) {
-        // M1-M4 where Energy Model reports full CPU + GPU + ANE + DRAM energy directly
         out->cpu_watts = em_cpu_w;
-        out->gpu_watts = em_gpu_w;
+        out->gpu_watts = (em_gpu_w > 0.0) ? em_gpu_w : pmp_gpu_total_w;
         out->ane_watts = em_ane_w;
         out->dram_watts = em_dram_w;
         out->package_watts = has_smc_power && out->smc_system_watts > 0
             ? out->smc_system_watts
-            : (em_cpu_w + em_gpu_w + em_ane_w + em_dram_w);
+            : (em_cpu_w + out->gpu_watts + em_ane_w + em_dram_w);
         out->has_power_data = true;
         snprintf(out->power_source, sizeof(out->power_source),
                  has_smc_power ? "AppleSMC + Energy Model" : "IOReport Energy Model");
     } else if (has_smc_power || has_pmp_energy) {
-        // M5+ where Energy Model CPU Energy is 0: use AppleSMC PSTR for real Total System Power,
-        // Energy Model GPU Energy (or PMP0 AGX) for GPU, and PMP0 MACC/PACC histograms for CPU!
-        double pmp_cpu_w = (pmp_ref_events > 0) ? (pmp_cpu_weighted_sum / (double)pmp_ref_events) : 0.0;
-        double pmp_gpu_w = (pmp_ref_events > 0) ? (pmp_gpu_weighted_sum / (double)pmp_ref_events) : 0.0;
+        double pmp_cpu_w = (pmp_ref_events > 0) ? (pmp_cpu_weighted_sum / refDiv) : 0.0;
 
         out->cpu_watts = pmp_cpu_w;
-        out->gpu_watts = (em_gpu_w > 0.0) ? em_gpu_w : pmp_gpu_w;
+        out->gpu_watts = (pmp_gpu_total_w > em_gpu_w) ? pmp_gpu_total_w : em_gpu_w;
         out->ane_watts = em_ane_w;
         out->dram_watts = em_dram_w;
 
@@ -775,7 +1141,6 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
         snprintf(out->power_source, sizeof(out->power_source),
                  has_smc_power && has_pmp_energy ? "AppleSMC + PMP0" : (has_smc_power ? "AppleSMC" : "PMP0"));
     } else if (em_gpu_w > 0.0) {
-        // Fallback: only GPU Energy reported (label explicitly so it's never mistaken for full system power!)
         out->gpu_watts = em_gpu_w;
         out->package_watts = em_gpu_w;
         out->has_power_data = true;
@@ -783,6 +1148,8 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     }
 
     // --- Reconcile Hardware DRAM Bandwidth (GB/s -> bytes/sec) ---
+    double client_rd_gbs = client_rd_ws / refDiv;
+    double client_wr_gbs = client_wr_ws / refDiv;
     if (simple_dram_rd_bps > 0.0 || simple_dram_wr_bps > 0.0) {
         out->dram_read_bytes_per_sec = simple_dram_rd_bps;
         out->dram_write_bytes_per_sec = simple_dram_wr_bps;
@@ -792,8 +1159,6 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
         out->dram_total_bytes_per_sec = simple_dram_tot_bps;
         out->has_dram_bw = true;
     } else if (has_amcc || has_client_bw) {
-        // Blend coarse 32 GB/s AMCC floor bucket seamlessly with 1 GB/s per-client DCS BW sum:
-        // effective_gbs = (floor_frac * client_gbs) + above_floor_weighted_gbs
         double rd_gbs = has_amcc ? (amcc_rd_floor * client_rd_gbs + amcc_rd_above) : client_rd_gbs;
         double wr_gbs = has_amcc ? (amcc_wr_floor * client_wr_gbs + amcc_wr_above) : client_wr_gbs;
         double tot_gbs = has_amcc ? (amcc_tot_floor * (client_rd_gbs + client_wr_gbs) + amcc_tot_above) : (rd_gbs + wr_gbs);

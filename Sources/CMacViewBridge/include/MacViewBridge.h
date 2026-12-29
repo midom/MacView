@@ -17,6 +17,7 @@ extern "C" {
 #define MV_MAX_CLUSTERS 16
 #define MV_MAX_BW_CHANNELS 32
 #define MV_MAX_PMU_EVENTS 32
+#define MV_MAX_GPU_PROCS 128
 
 // ---------------------------------------------------------------------------
 // 1. System Topology & Hardware Info
@@ -205,14 +206,35 @@ bool mv_sample_network(mv_net_snapshot_t *out_snap);
 
 typedef struct {
     char model[128];
+    char metal_plugin[64];
     uint32_t core_count;
     double device_utilization_pct;
     double renderer_utilization_pct;
     double tiler_utilization_pct;
     uint64_t in_use_system_memory_bytes;
     uint64_t alloc_system_memory_bytes;
+    uint64_t recommended_max_working_set_bytes;
+    uint64_t allocated_pb_size_bytes;
+    uint64_t tiled_scene_bytes;
+    uint64_t split_scene_count;
+    uint64_t recovery_count;
     bool valid;
 } mv_gpu_snapshot_t;
+
+typedef struct {
+    int32_t pid;
+    char name[64];
+    char api[24];
+    uint64_t accumulated_gpu_time_ns;
+} mv_gpu_proc_t;
+
+typedef struct {
+    bool available;
+    bool firmware_loaded;
+    bool is_exclave_proxy;
+    char driver_name[64];
+    char matched_name[64];
+} mv_ane_info_t;
 
 typedef struct {
     bool has_battery;
@@ -224,6 +246,8 @@ typedef struct {
 } mv_power_status_t;
 
 bool mv_sample_gpu(mv_gpu_snapshot_t *out_snap);
+uint32_t mv_sample_gpu_processes(mv_gpu_proc_t *out_procs, uint32_t max_count);
+bool mv_get_ane_info(mv_ane_info_t *out_info);
 bool mv_sample_power_status(mv_power_status_t *out_status);
 
 // ---------------------------------------------------------------------------
@@ -254,9 +278,63 @@ typedef struct {
     // Cluster / CPU frequencies
     uint32_t cluster_count;
     mv_cluster_freq_t clusters[MV_MAX_CLUSTERS];
-    // GPU P-state frequency
+    // GPU P-state frequency & extended hardware instrumentation
     double gpu_frequency_mhz;
+    double gpu_max_frequency_mhz;
     double gpu_active_residency_pct;
+    double gpu_temp_celsius;
+    double gpu_agx_watts;
+    double gpu_afr_watts;
+    // GPU Fabric (AF BW) vs DRAM (DCS BW) Bandwidth (bytes/sec)
+    double gpu_fabric_read_bps;
+    double gpu_fabric_write_bps;
+    double gpu_fabric_total_bps;
+    double gpu_dram_read_bps;
+    double gpu_dram_write_bps;
+    double gpu_dram_total_bps;
+    // GPU Hardware Memory Latency (cycles) & Outstanding Transactions
+    double gpu_mem_latency_avg_cycles;
+    double gpu_mem_latency_p95_cycles;
+    double gpu_mem_inflight_avg;
+    double gpu_mem_inflight_p95;
+    // GPU Per-Engine Submission Rates (/sec)
+    double gpu_compute_cdm_rate;
+    double gpu_geometry_gtp_rate;
+    double gpu_fragment_frg_rate;
+    double gpu_total_submissions_rate;
+    // GPU Throttling, Health & Lost-Performance Reason
+    double gpu_cs_throttle_dpe_rate;
+    double gpu_throttle_total_rate;
+    double gpu_lost_perf_pct;
+    char gpu_lost_perf_reason[32];
+    char gpu_power_zone[32];
+    uint64_t gpu_restarts_delta;
+    uint64_t gpu_kills_delta;
+    bool gpu_uv_warn_active;
+    bool has_gpu_hw_stats;
+
+    // Neural Engine (ANE) Hardware Instrumentation
+    double ane_fabric_l0_read_bps;
+    double ane_fabric_l0_write_bps;
+    double ane_fabric_l1_read_bps;
+    double ane_fabric_l1_write_bps;
+    double ane_dram_l0_read_bps;
+    double ane_dram_l0_write_bps;
+    double ane_dram_l1_read_bps;
+    double ane_dram_l1_write_bps;
+    double ane_soc_ni_uplink_bps;
+    double ane_compute_engagement_pct;
+    double ane_vmin_pct;
+    double ane_vnom_pct;
+    double ane_vmax_pct;
+    double ane_vovd_pct;
+    double ane_throttle_hw_pct;
+    double ane_throttle_ppt_pct;
+    double ane_throttle_clk_pct;
+    double ane_throttle_sw_pct;
+    double ane_power_throttle_rate;
+    bool has_ane_hw_stats;
+
     // Energy / Power in Watts
     double cpu_watts;
     double gpu_watts;

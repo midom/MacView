@@ -6,6 +6,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case cpu = "CPU & Cores"
     case hardware = "Hardware & Caches"
+    case gpuAne = "GPU & Neural Engine"
     case memory = "Memory & Bandwidth"
     case disk = "Disk & Storage"
     case network = "Network"
@@ -18,6 +19,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .overview:  return "gauge.with.dots.needle.67percent"
         case .cpu:       return "cpu"
         case .hardware:  return "memorychip"
+        case .gpuAne:    return "sparkles.rectangle.stack"
         case .memory:    return "square.stack.3d.up"
         case .disk:      return "internaldrive"
         case .network:   return "network"
@@ -303,19 +305,122 @@ struct NetworkMetrics: Codable {
     var protocols: NetworkProtocolMetrics = NetworkProtocolMetrics()
 }
 
-// MARK: - GPU & Power Telemetry
+// MARK: - GPU, Neural Engine & Power Telemetry
+
+struct GPUProcessMetric: Identifiable, Codable {
+    var id: Int32 { pid }
+    let pid: Int32
+    let name: String
+    let api: String
+    let gpuPercent: Double
+    let totalGPUTimeSeconds: Double
+}
 
 struct GPUMetrics: Codable {
     var valid: Bool = false
     var model: String = ""
+    var metalPlugin: String = ""
     var coreCount: Int = 0
     var deviceUtilizationPercent: Double = 0
     var rendererUtilizationPercent: Double = 0
     var tilerUtilizationPercent: Double = 0
     var frequencyMHz: Double = 0
+    var maxFrequencyMHz: Double = 0
     var activeResidencyPercent: Double = 0
+    var tempCelsius: Double = 0
+    var agxWatts: Double = 0
+    var afrWatts: Double = 0
     var inUseSystemMemoryBytes: UInt64 = 0
     var allocSystemMemoryBytes: UInt64 = 0
+    var recommendedMaxWorkingSetBytes: UInt64 = 0
+    var allocatedPBSizeBytes: UInt64 = 0
+    var tiledSceneBytes: UInt64 = 0
+    var splitSceneCount: UInt64 = 0
+    var recoveryCount: UInt64 = 0
+
+    // Fabric (AF BW) vs DRAM (DCS BW) Bandwidth
+    var fabricReadBytesPerSec: Double = 0
+    var fabricWriteBytesPerSec: Double = 0
+    var fabricTotalBytesPerSec: Double = 0
+    var dramReadBytesPerSec: Double = 0
+    var dramWriteBytesPerSec: Double = 0
+    var dramTotalBytesPerSec: Double = 0
+
+    // Hardware Memory Latency (cycles) & Outstanding Transactions
+    var memLatencyAvgCycles: Double = 0
+    var memLatencyP95Cycles: Double = 0
+    var memInFlightAvg: Double = 0
+    var memInFlightP95: Double = 0
+
+    // Per-Engine Queue Submission Rates (/sec)
+    var computeCDMRate: Double = 0
+    var geometryGTPRate: Double = 0
+    var fragmentFRGRate: Double = 0
+    var totalSubmissionsRate: Double = 0
+
+    // Throttling, Health & Lost-Performance Reason
+    var csThrottleDPERate: Double = 0
+    var throttleTotalRate: Double = 0
+    var lostPerfPercent: Double = 0
+    var lostPerfReason: String = "NONE"
+    var powerZone: String = "NO_ZONE"
+    var uvWarnActive: Bool = false
+    var restartsDelta: UInt64 = 0
+    var killsDelta: UInt64 = 0
+    var hasHWStats: Bool = false
+
+    var topProcesses: [GPUProcessMetric] = []
+
+    var totalWatts: Double { agxWatts + afrWatts }
+    var slcAbsorptionPercent: Double {
+        guard fabricTotalBytesPerSec > 0.05e9 else { return 0 }
+        let ratio = 1.0 - (dramTotalBytesPerSec / fabricTotalBytesPerSec)
+        return max(0, min(100, ratio * 100.0))
+    }
+}
+
+struct ANEMetrics: Codable {
+    var available: Bool = false
+    var firmwareLoaded: Bool = false
+    var isExclaveProxy: Bool = false
+    var driverName: String = ""
+    var matchedName: String = ""
+    var hasHWStats: Bool = false
+
+    // Dual-link Fabric & DRAM Bandwidth (bytes/sec)
+    var fabricL0ReadBytesPerSec: Double = 0
+    var fabricL0WriteBytesPerSec: Double = 0
+    var fabricL1ReadBytesPerSec: Double = 0
+    var fabricL1WriteBytesPerSec: Double = 0
+    var dramL0ReadBytesPerSec: Double = 0
+    var dramL0WriteBytesPerSec: Double = 0
+    var dramL1ReadBytesPerSec: Double = 0
+    var dramL1WriteBytesPerSec: Double = 0
+    var socNIUplinkBytesPerSec: Double = 0
+
+    var computeEngagementPercent: Double = 0
+    var powerWatts: Double = 0
+
+    // Voltage / Overdrive floor residency (%)
+    var vminPercent: Double = 0
+    var vnomPercent: Double = 0
+    var vmaxPercent: Double = 0
+    var vovdPercent: Double = 0
+
+    // Hardware throttle active %
+    var throttleHWPercent: Double = 0
+    var throttlePPTPercent: Double = 0
+    var throttleClkPercent: Double = 0
+    var throttleSWPercent: Double = 0
+    var powerThrottleRate: Double = 0
+
+    var totalFabricBytesPerSec: Double {
+        fabricL0ReadBytesPerSec + fabricL0WriteBytesPerSec + fabricL1ReadBytesPerSec + fabricL1WriteBytesPerSec
+    }
+
+    var totalDRAMBytesPerSec: Double {
+        dramL0ReadBytesPerSec + dramL0WriteBytesPerSec + dramL1ReadBytesPerSec + dramL1WriteBytesPerSec
+    }
 }
 
 struct PowerThermalMetrics: Codable {
@@ -431,6 +536,8 @@ struct ProcessEntry: Identifiable, Codable {
     let path: String
     let threads: Int
     let cpuPercent: Double
+    let gpuPercent: Double
+    let gpuTimeSeconds: Double
     let memoryFootprintBytes: UInt64
     let rssBytes: UInt64
     let virtualBytes: UInt64
@@ -471,6 +578,17 @@ struct HistoryPoint: Identifiable {
     let netRxMBs: Double
     let netTxMBs: Double
     let gpuPercent: Double
+    let gpuRendererPercent: Double
+    let gpuTilerPercent: Double
+    let gpuFabricGBs: Double
+    let gpuDramGBs: Double
+    let gpuMemLatencyCyc: Double
+    let gpuMemLatencyP95Cyc: Double
+    let gpuAgxWatts: Double
+    let gpuAfrWatts: Double
+    let aneFabricGBs: Double
+    let aneDramGBs: Double
+    let aneEngagementPercent: Double
     let packageWatts: Double
     let cpuWatts: Double
     let gpuWatts: Double
@@ -489,6 +607,7 @@ struct ExportSnapshot: Codable {
     let disk: DiskMetrics
     let network: NetworkMetrics
     let gpu: GPUMetrics
+    let ane: ANEMetrics
     let power: PowerThermalMetrics
     let pmu: HardwarePMUMetrics
     let topProcesses: [ProcessEntry]

@@ -22,6 +22,7 @@ let package = Package(
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation"),
+                .linkedFramework("Metal"),
             ]
         ),
         .executableTarget(
