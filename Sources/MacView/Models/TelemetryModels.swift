@@ -32,6 +32,26 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .processes:  return "list.bullet.rectangle.portrait"
         }
     }
+
+    var shortcutKey: Character {
+        switch self {
+        case .overview:   return "1"
+        case .cpu:        return "2"
+        case .hardware:   return "3"
+        case .gpuAne:     return "4"
+        case .memory:     return "5"
+        case .thermals:   return "6"
+        case .mediaBuses: return "7"
+        case .disk:       return "8"
+        case .network:    return "9"
+        case .kernel:     return "0"
+        case .processes:  return "-"
+        }
+    }
+
+    static func forShortcutKey(_ key: Character) -> SidebarSection? {
+        allCases.first { $0.shortcutKey == key }
+    }
 }
 
 enum PMUMode: Int32, CaseIterable, Identifiable {

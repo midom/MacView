@@ -22,10 +22,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct MacViewApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var store = TelemetryStore()
+    @State private var selectedSection: SidebarSection = .overview
 
     var body: some Scene {
         WindowGroup("MacView") {
-            ContentView(store: store)
+            ContentView(store: store, selectedSection: $selectedSection)
                 .frame(minWidth: 1020, minHeight: 680)
                 .onAppear {
                     let s = store
@@ -40,6 +41,15 @@ struct MacViewApp: App {
         .defaultSize(width: 1260, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .sidebar) {
+                Divider()
+                ForEach(SidebarSection.allCases) { section in
+                    Button(section.rawValue) {
+                        selectedSection = section
+                    }
+                    .keyboardShortcut(KeyEquivalent(section.shortcutKey), modifiers: .command)
+                }
+            }
         }
 
         MenuBarExtra {

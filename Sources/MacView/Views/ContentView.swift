@@ -4,24 +4,32 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @ObservedObject var store: TelemetryStore
-    @State private var selectedSection: SidebarSection = .overview
+    @Binding var selectedSection: SidebarSection
     @State private var exportAlertMessage: String?
+    @State private var keyMonitor: Any?
 
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 List(SidebarSection.allCases, selection: $selectedSection) { section in
                     Label {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(section.rawValue)
                                 .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
                             Spacer()
                             sidebarBadge(for: section)
+                            Text(String(section.shortcutKey))
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 14, height: 14)
+                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3))
                         }
                     } icon: {
                         Image(systemName: section.icon)
                             .foregroundStyle(iconColor(for: section))
                     }
+                    .help("\(section.rawValue) (Press \(String(section.shortcutKey)) or ⌘\(String(section.shortcutKey)))")
                     .tag(section)
                 }
                 .listStyle(.sidebar)
@@ -55,7 +63,7 @@ struct ContentView: View {
                 .padding(12)
                 .background(.ultraThinMaterial)
             }
-            .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
+            .navigationSplitViewColumnWidth(min: 225, ideal: 245, max: 280)
         } detail: {
             Group {
                 switch selectedSection {
@@ -136,6 +144,34 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(exportAlertMessage ?? "")
+        }
+        .onAppear {
+            installKeyMonitor()
+        }
+        .onDisappear {
+            if let monitor = keyMonitor {
+                NSEvent.removeMonitor(monitor)
+                keyMonitor = nil
+            }
+        }
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
+            guard mods.isEmpty else { return event }
+            if NSApp.keyWindow?.firstResponder is NSTextView {
+                return event
+            }
+            guard let chars = event.charactersIgnoringModifiers,
+                  chars.count == 1,
+                  let ch = chars.first,
+                  let target = SidebarSection.forShortcutKey(ch) else {
+                return event
+            }
+            selectedSection = target
+            return nil
         }
     }
 
