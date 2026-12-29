@@ -159,11 +159,23 @@ struct ContentView: View {
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
-            guard mods.isEmpty else { return event }
             if NSApp.keyWindow?.firstResponder is NSTextView {
                 return event
             }
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.numericPad, .function])
+
+            // Tab / Shift+Tab (and Ctrl+Tab / Ctrl+Shift+Tab) cycle forward/backward through tabs
+            if event.keyCode == 48 {
+                if mods.isEmpty || mods == .control {
+                    stepTab(by: 1)
+                    return nil
+                } else if mods == .shift || mods == [.control, .shift] {
+                    stepTab(by: -1)
+                    return nil
+                }
+            }
+
+            guard mods.isEmpty else { return event }
             guard let chars = event.charactersIgnoringModifiers,
                   chars.count == 1,
                   let ch = chars.first,
@@ -173,6 +185,13 @@ struct ContentView: View {
             selectedSection = target
             return nil
         }
+    }
+
+    private func stepTab(by delta: Int) {
+        let all = SidebarSection.allCases
+        guard let idx = all.firstIndex(of: selectedSection), !all.isEmpty else { return }
+        let next = (idx + delta + all.count) % all.count
+        selectedSection = all[next]
     }
 
     @ViewBuilder
