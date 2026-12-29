@@ -1,0 +1,202 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+struct ContentView: View {
+    @ObservedObject var store: TelemetryStore
+    @State private var selectedSection: SidebarSection = .overview
+    @State private var exportAlertMessage: String?
+
+    var body: some View {
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                List(SidebarSection.allCases, selection: $selectedSection) { section in
+                    Label {
+                        HStack {
+                            Text(section.rawValue)
+                                .font(.system(size: 13, weight: .medium))
+                            Spacer()
+                            sidebarBadge(for: section)
+                        }
+                    } icon: {
+                        Image(systemName: section.icon)
+                            .foregroundStyle(iconColor(for: section))
+                    }
+                    .tag(section)
+                }
+                .listStyle(.sidebar)
+
+                Divider()
+
+                // Live Sidebar Telemetry Footer
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Circle()
+                            .fill(store.pmu.isActive ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(store.pmu.isActive ? "Hardware PMU Live" : "Standard Telemetry")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if store.power.hasPowerData {
+                            Text(Formatters.watts(store.power.packageWatts))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .monospacedDigit()
+                        }
+                    }
+                    Text(store.hardware.cpuBrand)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                    Text("\(store.hardware.physicalCPUCount) cores • \(Formatters.bytes(store.hardware.totalMemoryBytes)) RAM")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(.ultraThinMaterial)
+            }
+            .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 260)
+        } detail: {
+            Group {
+                switch selectedSection {
+                case .overview:
+                    OverviewView(store: store, selectedSection: $selectedSection)
+                case .cpu:
+                    CPUView(store: store)
+                case .hardware:
+                    HardwareCountersView(store: store)
+                case .memory:
+                    MemoryView(store: store)
+                case .disk:
+                    DiskView(store: store)
+                case .network:
+                    NetworkView(store: store)
+                case .processes:
+                    ProcessesView(store: store)
+                }
+            }
+            .navigationTitle("MacView — \(selectedSection.rawValue)")
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Picker("Interval", selection: $store.sampleInterval) {
+                        Text("0.1s").tag(0.1)
+                        Text("0.5s").tag(0.5)
+                        Text("1s").tag(1.0)
+                        Text("2s").tag(2.0)
+                        Text("5s").tag(5.0)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 215)
+                    .help("Telemetry sampling interval")
+
+                    Button {
+                        store.isPaused.toggle()
+                    } label: {
+                        Label(store.isPaused ? "Resume" : "Pause", systemImage: store.isPaused ? "play.fill" : "pause.fill")
+                    }
+                    .help(store.isPaused ? "Resume live updates" : "Pause live updates")
+
+                    Button {
+                        if store.pmu.isActive {
+                            if !store.pmu.isRootDirect { store.disablePMU() }
+                        } else {
+                            store.enablePMU()
+                        }
+                    } label: {
+                        Label(
+                            store.pmu.isActive ? "PMU On" : "Enable PMU",
+                            systemImage: store.pmu.isActive ? "checkmark.shield.fill" : "lock.shield"
+                        )
+                    }
+                    .tint(store.pmu.isActive ? .green : .orange)
+                    .disabled(store.isEnablingPMU || store.pmu.isRootDirect)
+                    .help("Enable or disable elevated hardware PMU cache & pipeline counters")
+
+                    Button {
+                        exportSnapshot()
+                    } label: {
+                        Label("Export JSON", systemImage: "square.and.arrow.up")
+                    }
+                    .help("Export current hardware & system metrics snapshot to JSON")
+                }
+            }
+        }
+        .alert("Snapshot Export", isPresented: Binding(
+            get: { exportAlertMessage != nil },
+            set: { if !$0 { exportAlertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportAlertMessage ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarBadge(for section: SidebarSection) -> some View {
+        switch section {
+        case .overview:
+            EmptyView()
+        case .cpu:
+            Text(String(format: "%.0f%%", store.cpu.totalPercent))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        case .hardware:
+            Text(store.pmu.isActive ? String(format: "%.2f", store.pmu.ipc) : (store.cpu.userProcessesIPC > 0 ? String(format: "%.2f", store.cpu.userProcessesIPC) : "PMU"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(store.pmu.isActive ? .cyan : .secondary)
+                .monospacedDigit()
+        case .memory:
+            Text(String(format: "%.0f%%", store.memory.usedPercent))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        case .disk:
+            Text(Formatters.rateBytes(store.disk.readBytesPerSec + store.disk.writeBytesPerSec))
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        case .network:
+            Text(Formatters.rateBytes(store.network.rxBytesPerSec + store.network.txBytesPerSec))
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        case .processes:
+            Text("\(store.processes.count)")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+    }
+
+    private func iconColor(for section: SidebarSection) -> Color {
+        switch section {
+        case .overview:  return .accentColor
+        case .cpu:       return .blue
+        case .hardware:  return .cyan
+        case .memory:    return .purple
+        case .disk:      return .green
+        case .network:   return .orange
+        case .processes: return .indigo
+        }
+    }
+
+    private func exportSnapshot() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "macview-snapshot.json"
+        if panel.runModal() == .OK, let url = panel.url {
+            let snap = store.buildExportSnapshot()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            do {
+                let data = try encoder.encode(snap)
+                try data.write(to: url)
+                exportAlertMessage = "Saved snapshot to \(url.path)"
+            } catch {
+                exportAlertMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+    }
+}

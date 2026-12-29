@@ -1,0 +1,423 @@
+#ifndef MACVIEW_BRIDGE_H
+#define MACVIEW_BRIDGE_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MV_MAX_PERF_LEVELS 4
+#define MV_MAX_CORES 128
+#define MV_MAX_DISKS 32
+#define MV_MAX_VOLUMES 32
+#define MV_MAX_IFACES 48
+#define MV_MAX_CLUSTERS 16
+#define MV_MAX_BW_CHANNELS 32
+#define MV_MAX_PMU_EVENTS 32
+
+// ---------------------------------------------------------------------------
+// 1. System Topology & Hardware Info
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char name[64];
+    uint32_t physical_cpus;
+    uint32_t logical_cpus;
+    uint64_t l1i_cache_bytes;
+    uint64_t l1d_cache_bytes;
+    uint64_t l2_cache_bytes;
+    uint32_t cpus_per_l2;
+} mv_perf_level_t;
+
+typedef struct {
+    char cpu_brand[128];
+    char model_id[64];
+    char arch[32];
+    char os_version[64];
+    char gpu_model[128];
+    uint32_t gpu_core_count;
+    uint64_t total_memory_bytes;
+    uint64_t page_size_bytes;
+    uint64_t cache_line_bytes;
+    uint32_t physical_cpu_count;
+    uint32_t logical_cpu_count;
+    uint32_t perf_level_count;
+    mv_perf_level_t perf_levels[MV_MAX_PERF_LEVELS];
+    bool has_sme;
+    bool has_sme2;
+    bool has_mte;
+    bool is_apple_silicon;
+} mv_system_info_t;
+
+bool mv_get_system_info(mv_system_info_t *out_info);
+
+// ---------------------------------------------------------------------------
+// 2. CPU Ticks & Load
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t user;
+    uint64_t system;
+    uint64_t idle;
+    uint64_t nice;
+} mv_cpu_ticks_t;
+
+typedef struct {
+    uint32_t core_count;
+    mv_cpu_ticks_t cores[MV_MAX_CORES];
+    double load_avg[3];
+    double uptime_seconds;
+    uint32_t process_count;
+    uint32_t thread_count;
+} mv_cpu_snapshot_t;
+
+bool mv_sample_cpu(mv_cpu_snapshot_t *out_snap);
+
+// ---------------------------------------------------------------------------
+// 3. Memory & VM Stats
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint64_t total_bytes;
+    uint64_t active_bytes;
+    uint64_t inactive_bytes;
+    uint64_t wired_bytes;
+    uint64_t speculative_bytes;
+    uint64_t compressor_bytes;           // physical bytes occupied by compressor
+    uint64_t compressed_uncompressed_bytes; // original size of compressed pages
+    uint64_t purgeable_bytes;
+    uint64_t external_bytes;             // file-backed cache
+    uint64_t internal_bytes;             // app / anonymous memory
+    uint64_t free_bytes;
+    uint64_t swap_total_bytes;
+    uint64_t swap_used_bytes;
+    int32_t memory_pressure_level;       // 1 = normal, 2 = warn, 4 = critical
+    // Cumulative VM event counters
+    uint64_t faults;
+    uint64_t cow_faults;
+    uint64_t zero_fills;
+    uint64_t reactivations;
+    uint64_t pageins;
+    uint64_t pageouts;
+    uint64_t compressions;
+    uint64_t decompressions;
+    uint64_t swapins;
+    uint64_t swapouts;
+    uint64_t lookups;
+    uint64_t hits;
+} mv_memory_snapshot_t;
+
+bool mv_sample_memory(mv_memory_snapshot_t *out_snap);
+
+// ---------------------------------------------------------------------------
+// 4. Disk & Storage I/O
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char name[64];
+    uint64_t bytes_read;
+    uint64_t bytes_written;
+    uint64_t ops_read;
+    uint64_t ops_written;
+    uint64_t read_time_ns;
+    uint64_t write_time_ns;
+    uint64_t errors_read;
+    uint64_t errors_written;
+} mv_disk_device_t;
+
+typedef struct {
+    uint32_t device_count;
+    mv_disk_device_t devices[MV_MAX_DISKS];
+} mv_disk_snapshot_t;
+
+typedef struct {
+    char mount_point[256];
+    char device_name[128];
+    char fs_type[32];
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    uint64_t available_bytes;
+} mv_volume_info_t;
+
+typedef struct {
+    uint32_t volume_count;
+    mv_volume_info_t volumes[MV_MAX_VOLUMES];
+} mv_volumes_snapshot_t;
+
+bool mv_sample_disks(mv_disk_snapshot_t *out_snap);
+bool mv_sample_volumes(mv_volumes_snapshot_t *out_snap);
+
+// ---------------------------------------------------------------------------
+// 5. Network Interfaces & Protocol Counters
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char name[32];
+    char ipv4[64];
+    char ipv6[128];
+    bool is_up;
+    bool is_running;
+    bool is_loopback;
+    uint32_t mtu;
+    uint64_t baudrate;
+    uint64_t ibytes;
+    uint64_t obytes;
+    uint64_t ipackets;
+    uint64_t opackets;
+    uint64_t ierrors;
+    uint64_t oerrors;
+    uint64_t iqdrops;
+} mv_net_iface_t;
+
+typedef struct {
+    uint64_t tcp_tx_packets;
+    uint64_t tcp_tx_bytes;
+    uint64_t tcp_rx_packets;
+    uint64_t tcp_rx_bytes;
+    uint64_t tcp_retransmit_packets;
+    uint64_t tcp_retransmit_bytes;
+    uint64_t tcp_conn_attempts;
+    uint64_t tcp_conn_accepts;
+    uint64_t tcp_drops;
+    uint64_t udp_rx_packets;
+    uint64_t udp_tx_packets;
+    uint64_t udp_drops;
+    uint64_t ip_rx_packets;
+    uint64_t ip_tx_packets;
+    uint64_t ip_dropped;
+    bool valid;
+} mv_net_protocol_t;
+
+typedef struct {
+    uint32_t iface_count;
+    mv_net_iface_t ifaces[MV_MAX_IFACES];
+    mv_net_protocol_t protocols;
+} mv_net_snapshot_t;
+
+bool mv_sample_network(mv_net_snapshot_t *out_snap);
+
+// ---------------------------------------------------------------------------
+// 6. GPU & Power / Thermal
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char model[128];
+    uint32_t core_count;
+    double device_utilization_pct;
+    double renderer_utilization_pct;
+    double tiler_utilization_pct;
+    uint64_t in_use_system_memory_bytes;
+    uint64_t alloc_system_memory_bytes;
+    bool valid;
+} mv_gpu_snapshot_t;
+
+typedef struct {
+    bool has_battery;
+    bool is_charging;
+    bool on_ac_power;
+    int32_t battery_percent;
+    int32_t time_remaining_minutes;
+    int32_t thermal_level; // 0=nominal, 1=fair, 2=serious, 3=critical
+} mv_power_status_t;
+
+bool mv_sample_gpu(mv_gpu_snapshot_t *out_snap);
+bool mv_sample_power_status(mv_power_status_t *out_status);
+
+// ---------------------------------------------------------------------------
+// 7. IOReport Hardware Telemetry (Frequencies, Power, DRAM Bandwidth)
+// ---------------------------------------------------------------------------
+
+typedef struct mv_ioreport_ctx mv_ioreport_ctx_t;
+
+typedef struct {
+    char name[64];
+    double frequency_mhz;
+    double max_frequency_mhz;
+    double active_residency_pct;
+} mv_cluster_freq_t;
+
+typedef struct {
+    char group[48];
+    char subgroup[48];
+    char name[64];
+    char unit[24];
+    double rate_per_sec;
+    double raw_delta;
+} mv_bw_channel_t;
+
+typedef struct {
+    bool valid;
+    double sample_duration_sec;
+    // Cluster / CPU frequencies
+    uint32_t cluster_count;
+    mv_cluster_freq_t clusters[MV_MAX_CLUSTERS];
+    // GPU P-state frequency
+    double gpu_frequency_mhz;
+    double gpu_active_residency_pct;
+    // Energy / Power in Watts
+    double cpu_watts;
+    double gpu_watts;
+    double ane_watts;
+    double dram_watts;
+    double package_watts;
+    double smc_system_watts;   // AppleSMC PSTR (real total system power)
+    double smc_dcin_watts;     // AppleSMC PDTR (DC-in power)
+    double smc_compute_watts;  // AppleSMC PHPC (SoC compute rail)
+    char power_source[48];     // e.g. "AppleSMC + PMP0" or "IOReport"
+    bool has_power_data;
+    // DRAM / Memory Controller Bandwidth (bytes/sec)
+    double dram_read_bytes_per_sec;
+    double dram_write_bytes_per_sec;
+    double dram_total_bytes_per_sec;
+    bool has_dram_bw;
+    // Raw discovered memory/bandwidth/fabric channels
+    uint32_t bw_channel_count;
+    mv_bw_channel_t bw_channels[MV_MAX_BW_CHANNELS];
+} mv_ioreport_sample_t;
+
+mv_ioreport_ctx_t *mv_ioreport_create(void);
+void mv_ioreport_destroy(mv_ioreport_ctx_t *ctx);
+bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out_sample);
+
+// ---------------------------------------------------------------------------
+// 8. Hardware PMU Counters (kpc + kperfdata)
+// ---------------------------------------------------------------------------
+
+typedef enum {
+    MV_PMU_MODE_CACHE = 0,
+    MV_PMU_MODE_SOURCES = 1,
+    MV_PMU_MODE_PIPELINE = 2,
+    MV_PMU_MODE_ALL_MUX = 3,
+} mv_pmu_mode_t;
+
+typedef struct mv_pmu_ctx mv_pmu_ctx_t;
+
+typedef struct {
+    uint32_t core_index;
+    uint64_t cycles;
+    uint64_t instructions;
+    double cache_duration_sec;
+    uint64_t cache_instructions;
+    uint64_t l1d_accesses;
+    uint64_t l1d_misses;
+    uint64_t l1i_accesses;
+    uint64_t l1i_misses;
+    uint64_t l2_accesses;
+    uint64_t l2_misses;
+    double sources_duration_sec;
+    uint64_t memsys_loads;
+    uint64_t pipeline_instructions;
+    uint64_t branches;
+    uint64_t branch_mispredicts;
+    uint64_t tlb_d_misses;
+    uint64_t tlb_i_misses;
+    uint64_t stall_frontend;
+    uint64_t stall_backend;
+} mv_pmu_core_delta_t;
+
+typedef struct {
+    bool valid;
+    bool is_root;
+    int32_t mode;
+    int32_t active_group; // 0=cache, 1=sources, 2=pipeline
+    double sample_duration_sec;
+    uint32_t core_count;
+    char db_name[64];
+    char error_message[192];
+
+    // Latest tick core throughput
+    uint64_t cycles;
+    uint64_t instructions;
+
+    // Cache Hierarchy (Group 0) — with its own matched window & denominators
+    double cache_duration_sec;
+    uint64_t cache_cycles;
+    uint64_t cache_instructions;
+    uint64_t l1d_accesses;
+    uint64_t l1d_misses;
+    uint64_t l1d_writebacks;
+    uint64_t l1i_accesses;
+    uint64_t l1i_misses;
+    uint64_t l2_accesses;
+    uint64_t l2_misses;
+    bool has_cache_group;
+
+    // Load Data Sources & Coherency (Group 1) — with its own matched window
+    double sources_duration_sec;
+    uint64_t sources_cycles;
+    uint64_t sources_instructions;
+    uint64_t ld_src_store_fwd;
+    uint64_t ld_src_pl2;
+    uint64_t ld_src_shared_l2;
+    uint64_t ld_src_same_cluster;
+    uint64_t ld_src_other_cluster;
+    uint64_t ld_src_memsys_dram;
+    uint64_t atomic_contention_fails;
+    bool has_sources_group;
+
+    // Pipeline, Branches & TLB (Group 2) — with its own matched window
+    double pipeline_duration_sec;
+    uint64_t pipeline_cycles;
+    uint64_t pipeline_instructions;
+    uint64_t branches;
+    uint64_t branch_mispredicts;
+    uint64_t tlb_d_misses;
+    uint64_t tlb_i_misses;
+    uint64_t l2_tlb_d_misses;
+    uint64_t stall_frontend;
+    uint64_t stall_backend;
+    uint64_t inst_ldst;
+    uint64_t inst_simd;
+    uint64_t inst_sme;
+    bool has_pipeline_group;
+
+    // Per-core deltas
+    mv_pmu_core_delta_t cores[MV_MAX_CORES];
+} mv_pmu_sample_t;
+
+bool mv_pmu_is_root(void);
+uint32_t mv_pmu_available_event_count(char *out_db_name, size_t name_len);
+mv_pmu_ctx_t *mv_pmu_create(mv_pmu_mode_t mode, char *out_err, size_t err_len);
+bool mv_pmu_set_mode(mv_pmu_ctx_t *ctx, mv_pmu_mode_t mode, char *out_err, size_t err_len);
+void mv_pmu_destroy(mv_pmu_ctx_t *ctx);
+bool mv_pmu_sample(mv_pmu_ctx_t *ctx, mv_pmu_sample_t *out_sample);
+
+// ---------------------------------------------------------------------------
+// 9. Process Table (Activity Monitor + Per-Process Hardware IPC)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    int32_t pid;
+    int32_t ppid;
+    uint32_t uid;
+    char name[64];
+    char user[48];
+    char path[256];
+    int32_t thread_count;
+    uint64_t user_time_ns;
+    uint64_t system_time_ns;
+    uint64_t phys_footprint_bytes;
+    uint64_t rss_bytes;
+    uint64_t virtual_bytes;
+    uint64_t wired_bytes;
+    uint64_t disk_read_bytes;
+    uint64_t disk_write_bytes;
+    uint64_t instructions;
+    uint64_t cycles;
+    uint64_t pageins;
+    uint64_t idle_wakeups;
+    uint64_t interrupt_wakeups;
+    bool rusage_valid;
+} mv_process_info_t;
+
+// Returns number of processes written (up to max_count)
+uint32_t mv_sample_processes(mv_process_info_t *out_procs, uint32_t max_count);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // MACVIEW_BRIDGE_H

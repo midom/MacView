@@ -1,0 +1,495 @@
+import Foundation
+
+// MARK: - Navigation
+
+enum SidebarSection: String, CaseIterable, Identifiable {
+    case overview = "Overview"
+    case cpu = "CPU & Cores"
+    case hardware = "Hardware & Caches"
+    case memory = "Memory & Bandwidth"
+    case disk = "Disk & Storage"
+    case network = "Network"
+    case processes = "Processes"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .overview:  return "gauge.with.dots.needle.67percent"
+        case .cpu:       return "cpu"
+        case .hardware:  return "memorychip"
+        case .memory:    return "square.stack.3d.up"
+        case .disk:      return "internaldrive"
+        case .network:   return "network"
+        case .processes: return "list.bullet.rectangle.portrait"
+        }
+    }
+}
+
+enum PMUMode: Int32, CaseIterable, Identifiable {
+    case allMux = 3
+    case cache = 0
+    case sources = 1
+    case pipeline = 2
+
+    var id: Int32 { rawValue }
+
+    var title: String {
+        switch self {
+        case .allMux:   return "All (Multiplexed)"
+        case .cache:    return "Cache Hierarchy"
+        case .sources:  return "Load Data Sources"
+        case .pipeline: return "Pipeline & Stalls"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .allMux:   return "Round-robin across Caches, Load Sources & Pipeline"
+        case .cache:    return "Dedicated L1I, L1D, L2, Writebacks & DRAM loads"
+        case .sources:  return "Where load data comes from (Store, PL2, L2, Cluster, DRAM)"
+        case .pipeline: return "Frontend/Backend stalls, Branches, TLB & Instruction mix"
+        }
+    }
+}
+
+// MARK: - Static System Topology
+
+struct PerfLevelInfo: Identifiable, Codable {
+    let id: Int
+    let name: String
+    let physicalCPUs: Int
+    let logicalCPUs: Int
+    let l1iCacheBytes: UInt64
+    let l1dCacheBytes: UInt64
+    let l2CacheBytes: UInt64
+    let cpusPerL2: Int
+}
+
+struct SystemHardwareInfo: Codable {
+    var cpuBrand: String = "Apple Silicon"
+    var modelID: String = ""
+    var arch: String = "arm64"
+    var osVersion: String = ""
+    var gpuModel: String = ""
+    var gpuCoreCount: Int = 0
+    var totalMemoryBytes: UInt64 = 0
+    var pageSizeBytes: UInt64 = 16384
+    var cacheLineBytes: UInt64 = 128
+    var physicalCPUCount: Int = 0
+    var logicalCPUCount: Int = 0
+    var perfLevels: [PerfLevelInfo] = []
+    var hasSME: Bool = false
+    var hasSME2: Bool = false
+    var hasMTE: Bool = false
+    var isAppleSilicon: Bool = true
+    var kpepEventCount: Int = 0
+    var kpepDBName: String = ""
+}
+
+// MARK: - CPU Telemetry
+
+struct CoreCPUUsage: Identifiable, Codable {
+    let id: Int
+    let perfLevelName: String
+    let userPercent: Double
+    let systemPercent: Double
+    let nicePercent: Double
+    let idlePercent: Double
+
+    var totalPercent: Double {
+        min(100.0, max(0.0, userPercent + systemPercent + nicePercent))
+    }
+}
+
+struct CPUClusterFrequency: Identifiable, Codable {
+    var id: String { name }
+    let name: String
+    let frequencyMHz: Double
+    let maxFrequencyMHz: Double
+    let activeResidencyPercent: Double
+}
+
+struct CPUMetrics: Codable {
+    var totalPercent: Double = 0
+    var userPercent: Double = 0
+    var systemPercent: Double = 0
+    var idlePercent: Double = 100
+    var loadAvg1: Double = 0
+    var loadAvg5: Double = 0
+    var loadAvg15: Double = 0
+    var uptimeSeconds: Double = 0
+    var processCount: Int = 0
+    var totalThreads: Int = 0
+    var cores: [CoreCPUUsage] = []
+    var clusters: [CPUClusterFrequency] = []
+    // Non-root aggregate IPC from proc_pid_rusage across accessible processes
+    var userProcessesIPC: Double = 0
+    var userProcessesGIPS: Double = 0
+    var userProcessesSampledCount: Int = 0
+}
+
+// MARK: - Memory & Bandwidth Telemetry
+
+struct BandwidthChannelMetric: Identifiable, Codable {
+    var id: String { "\(group)/\(subgroup)/\(name)" }
+    let group: String
+    let subgroup: String
+    let name: String
+    let unit: String
+    let ratePerSec: Double
+}
+
+struct MemoryMetrics: Codable {
+    var totalBytes: UInt64 = 0
+    var activeBytes: UInt64 = 0
+    var inactiveBytes: UInt64 = 0
+    var wiredBytes: UInt64 = 0
+    var speculativeBytes: UInt64 = 0
+    var compressorBytes: UInt64 = 0
+    var compressedUncompressedBytes: UInt64 = 0
+    var purgeableBytes: UInt64 = 0
+    var externalBytes: UInt64 = 0 // File cache
+    var internalBytes: UInt64 = 0 // App memory
+    var freeBytes: UInt64 = 0
+    var swapTotalBytes: UInt64 = 0
+    var swapUsedBytes: UInt64 = 0
+    var pressureLevel: Int = 1 // 1=Normal, 2=Warn, 4=Critical
+
+    // Rates per second
+    var pageinsPerSec: Double = 0
+    var pageoutsPerSec: Double = 0
+    var compressionsPerSec: Double = 0
+    var decompressionsPerSec: Double = 0
+    var faultsPerSec: Double = 0
+    var cowFaultsPerSec: Double = 0
+    var zeroFillsPerSec: Double = 0
+    var swapinsPerSec: Double = 0
+    var swapoutsPerSec: Double = 0
+
+    // Hardware Memory Bandwidth (IOReport DCS/AMC/DRAM + PMU Cache-to-DRAM)
+    var dramReadBytesPerSec: Double = 0
+    var dramWriteBytesPerSec: Double = 0
+    var dramTotalBytesPerSec: Double = 0
+    var hasIOReportDramBW: Bool = false
+    var pmuL1DMissBWBytesPerSec: Double = 0
+    var pmuL1DWritebackBWBytesPerSec: Double = 0
+    var pmuMemSysLoadBWBytesPerSec: Double = 0
+    var bwChannels: [BandwidthChannelMetric] = []
+
+    var usedBytes: UInt64 {
+        internalBytes + wiredBytes + compressorBytes
+    }
+
+    var usedPercent: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(100.0, Double(usedBytes) * 100.0 / Double(totalBytes))
+    }
+
+    var compressionRatio: Double {
+        guard compressorBytes > 0 else { return 0 }
+        return Double(compressedUncompressedBytes) / Double(compressorBytes)
+    }
+
+    var pressureLabel: String {
+        switch pressureLevel {
+        case 1:  return "Nominal"
+        case 2:  return "Warning"
+        default: return "Critical"
+        }
+    }
+
+    var effectiveBandwidthBytesPerSec: Double {
+        if hasIOReportDramBW && dramTotalBytesPerSec > 0 {
+            return dramTotalBytesPerSec
+        }
+        return pmuMemSysLoadBWBytesPerSec + pmuL1DWritebackBWBytesPerSec
+    }
+}
+
+// MARK: - Disk & Storage Telemetry
+
+struct DiskDeviceMetrics: Identifiable, Codable {
+    var id: String { name }
+    let name: String
+    let readBytesPerSec: Double
+    let writeBytesPerSec: Double
+    let readIOPS: Double
+    let writeIOPS: Double
+    let avgReadLatencyMs: Double
+    let avgWriteLatencyMs: Double
+    let totalBytesRead: UInt64
+    let totalBytesWritten: UInt64
+    let errors: UInt64
+}
+
+struct VolumeMetrics: Identifiable, Codable {
+    var id: String { mountPoint }
+    let mountPoint: String
+    let deviceName: String
+    let fsType: String
+    let totalBytes: UInt64
+    let freeBytes: UInt64
+    let availableBytes: UInt64
+
+    var usedBytes: UInt64 {
+        totalBytes > availableBytes ? (totalBytes - availableBytes) : 0
+    }
+
+    var usedPercent: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(100.0, Double(usedBytes) * 100.0 / Double(totalBytes))
+    }
+}
+
+struct DiskMetrics: Codable {
+    var readBytesPerSec: Double = 0
+    var writeBytesPerSec: Double = 0
+    var readIOPS: Double = 0
+    var writeIOPS: Double = 0
+    var avgReadLatencyMs: Double = 0
+    var avgWriteLatencyMs: Double = 0
+    var devices: [DiskDeviceMetrics] = []
+    var volumes: [VolumeMetrics] = []
+}
+
+// MARK: - Network Telemetry
+
+struct NetworkInterfaceMetrics: Identifiable, Codable {
+    var id: String { name }
+    let name: String
+    let ipv4: String
+    let ipv6: String
+    let isUp: Bool
+    let isRunning: Bool
+    let isLoopback: Bool
+    let mtu: UInt32
+    let baudrate: UInt64
+    let rxBytesPerSec: Double
+    let txBytesPerSec: Double
+    let rxPacketsPerSec: Double
+    let txPacketsPerSec: Double
+    let totalRxBytes: UInt64
+    let totalTxBytes: UInt64
+    let errors: UInt64
+    let drops: UInt64
+}
+
+struct NetworkProtocolMetrics: Codable {
+    var valid: Bool = false
+    var tcpTxPacketsPerSec: Double = 0
+    var tcpRxPacketsPerSec: Double = 0
+    var tcpRetransmitPacketsPerSec: Double = 0
+    var tcpRetransmitPercent: Double = 0
+    var tcpConnAttemptsPerSec: Double = 0
+    var tcpDropsPerSec: Double = 0
+    var udpRxPacketsPerSec: Double = 0
+    var udpTxPacketsPerSec: Double = 0
+    var udpDropsPerSec: Double = 0
+    var ipRxPacketsPerSec: Double = 0
+    var ipTxPacketsPerSec: Double = 0
+    var totalTcpRetransmits: UInt64 = 0
+    var totalTcpTxPackets: UInt64 = 0
+}
+
+struct NetworkMetrics: Codable {
+    var rxBytesPerSec: Double = 0
+    var txBytesPerSec: Double = 0
+    var rxPacketsPerSec: Double = 0
+    var txPacketsPerSec: Double = 0
+    var totalRxBytes: UInt64 = 0
+    var totalTxBytes: UInt64 = 0
+    var interfaces: [NetworkInterfaceMetrics] = []
+    var protocols: NetworkProtocolMetrics = NetworkProtocolMetrics()
+}
+
+// MARK: - GPU & Power Telemetry
+
+struct GPUMetrics: Codable {
+    var valid: Bool = false
+    var model: String = ""
+    var coreCount: Int = 0
+    var deviceUtilizationPercent: Double = 0
+    var rendererUtilizationPercent: Double = 0
+    var tilerUtilizationPercent: Double = 0
+    var frequencyMHz: Double = 0
+    var activeResidencyPercent: Double = 0
+    var inUseSystemMemoryBytes: UInt64 = 0
+    var allocSystemMemoryBytes: UInt64 = 0
+}
+
+struct PowerThermalMetrics: Codable {
+    var hasPowerData: Bool = false
+    var cpuWatts: Double = 0
+    var gpuWatts: Double = 0
+    var aneWatts: Double = 0
+    var dramWatts: Double = 0
+    var packageWatts: Double = 0
+    var smcSystemWatts: Double = 0
+    var smcDCInWatts: Double = 0
+    var smcComputeWatts: Double = 0
+    var powerSource: String = ""
+    var hasBattery: Bool = false
+    var isCharging: Bool = false
+    var onACPower: Bool = true
+    var batteryPercent: Int = 100
+    var timeRemainingMinutes: Int = -1
+    var thermalState: String = "Nominal"
+    var thermalLevel: Int = 0
+}
+
+// MARK: - Hardware PMU Counters (kpc)
+
+struct CorePMUMetric: Identifiable, Codable {
+    let id: Int
+    let perfLevelName: String
+    let ipc: Double
+    let effectiveGHz: Double
+    let gips: Double
+    let l1dHitRatePercent: Double
+    let l1dMissMPKI: Double
+    let l2HitRatePercent: Double
+    let memsysLoadsPerSec: Double
+    let branchMispredMPKI: Double
+    let tlbDMissMPKI: Double
+}
+
+struct HardwarePMUMetrics: Codable {
+    var isActive: Bool = false
+    var isRootDirect: Bool = false
+    var isHelperConnected: Bool = false
+    var statusMessage: String = "Hardware PMU counters require Admin privileges"
+    var dbName: String = ""
+    var activeGroup: Int = 0
+    var sampleDurationSec: Double = 1.0
+
+    // Core Throughput
+    var ipc: Double = 0
+    var gips: Double = 0               // Billion instructions / sec
+    var totalCyclesPerSec: Double = 0
+    var effectiveAvgGHz: Double = 0
+
+    // Cache Hierarchy
+    var hasCacheGroup: Bool = false
+    var l1dAccessesPerSec: Double = 0
+    var l1dMissesPerSec: Double = 0
+    var l1dHitRatePercent: Double = 0
+    var l1dMissMPKI: Double = 0
+    var l1dMissBandwidthBytesPerSec: Double = 0
+    var l1dWritebacksPerSec: Double = 0
+    var l1dWritebackBandwidthBytesPerSec: Double = 0
+
+    var l1iAccessesPerSec: Double = 0
+    var l1iMissesPerSec: Double = 0
+    var l1iHitRatePercent: Double = 0
+    var l1iMissMPKI: Double = 0
+
+    var l2AccessesPerSec: Double = 0
+    var l2MissesPerSec: Double = 0
+    var l2HitRatePercent: Double = 0
+    var l2MissMPKI: Double = 0
+
+    // Load Data Sources & Coherency
+    var hasSourcesGroup: Bool = false
+    var ldSrcStoreFwdPerSec: Double = 0
+    var ldSrcPL2PerSec: Double = 0
+    var ldSrcSharedL2PerSec: Double = 0
+    var ldSrcSameClusterPerSec: Double = 0
+    var ldSrcOtherClusterPerSec: Double = 0
+    var ldSrcMemsysDramPerSec: Double = 0
+    var memsysLoadBandwidthBytesPerSec: Double = 0
+    var atomicContentionFailsPerSec: Double = 0
+
+    // Pipeline, Branches & TLB
+    var hasPipelineGroup: Bool = false
+    var branchesPerSec: Double = 0
+    var branchMispredictsPerSec: Double = 0
+    var branchAccuracyPercent: Double = 0
+    var branchMispredMPKI: Double = 0
+    var tlbDMissPerSec: Double = 0
+    var tlbIMissPerSec: Double = 0
+    var l2TlbDMissPerSec: Double = 0
+    var tlbDMissMPKI: Double = 0
+    var tlbIMissMPKI: Double = 0
+    var frontendStallPercent: Double = 0
+    var backendStallPercent: Double = 0
+    var ldstSharePercent: Double = 0
+    var simdSharePercent: Double = 0
+
+    var cores: [CorePMUMetric] = []
+}
+
+// MARK: - Process Activity Monitor
+
+struct ProcessEntry: Identifiable, Codable {
+    var id: Int32 { pid }
+    let pid: Int32
+    let ppid: Int32
+    let uid: UInt32
+    let user: String
+    let name: String
+    let path: String
+    let threads: Int
+    let cpuPercent: Double
+    let memoryFootprintBytes: UInt64
+    let rssBytes: UInt64
+    let virtualBytes: UInt64
+    let wiredBytes: UInt64
+    let diskReadBytesPerSec: Double
+    let diskWriteBytesPerSec: Double
+    let totalDiskReadBytes: UInt64
+    let totalDiskWriteBytes: UInt64
+    let instructionsPerSec: Double
+    let cyclesPerSec: Double
+    let ipc: Double
+    let totalInstructions: UInt64
+    let totalCycles: UInt64
+    let idleWakeupsPerSec: Double
+    let pageins: UInt64
+    let rusageValid: Bool
+
+    var effectiveMemoryBytes: UInt64 {
+        memoryFootprintBytes > 0 ? memoryFootprintBytes : rssBytes
+    }
+}
+
+// MARK: - Time-Series History
+
+struct HistoryPoint: Identifiable {
+    let id = UUID()
+    let timestamp: Date
+    let cpuTotal: Double
+    let cpuUser: Double
+    let cpuSystem: Double
+    let memoryUsedPercent: Double
+    let memoryBandwidthGBs: Double
+    let dramReadGBs: Double
+    let dramWriteGBs: Double
+    let diskReadMBs: Double
+    let diskWriteMBs: Double
+    let diskTotalIOPS: Double
+    let netRxMBs: Double
+    let netTxMBs: Double
+    let gpuPercent: Double
+    let packageWatts: Double
+    let cpuWatts: Double
+    let gpuWatts: Double
+    let ipc: Double
+    let l1dHitRate: Double
+    let l1iHitRate: Double
+    let l2HitRate: Double
+    let branchAccuracy: Double
+}
+
+struct ExportSnapshot: Codable {
+    let capturedAt: Date
+    let hardware: SystemHardwareInfo
+    let cpu: CPUMetrics
+    let memory: MemoryMetrics
+    let disk: DiskMetrics
+    let network: NetworkMetrics
+    let gpu: GPUMetrics
+    let power: PowerThermalMetrics
+    let pmu: HardwarePMUMetrics
+    let topProcesses: [ProcessEntry]
+}

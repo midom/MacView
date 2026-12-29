@@ -1,0 +1,975 @@
+import Foundation
+import SwiftUI
+import Darwin
+import CMacViewBridge
+
+private struct PrevProcState {
+    let cpuTimeNs: UInt64
+    let diskRead: UInt64
+    let diskWrite: UInt64
+    let instructions: UInt64
+    let cycles: UInt64
+    let idleWakeups: UInt64
+}
+
+private struct PrevDiskState {
+    let bytesRead: UInt64
+    let bytesWritten: UInt64
+    let opsRead: UInt64
+    let opsWritten: UInt64
+    let readTimeNs: UInt64
+    let writeTimeNs: UInt64
+}
+
+private struct PrevNetIfaceState {
+    let ibytes: UInt64
+    let obytes: UInt64
+    let ipackets: UInt64
+    let opackets: UInt64
+}
+
+private struct SampleFrame: Sendable {
+    let cpu: CPUMetrics
+    let memory: MemoryMetrics
+    let disk: DiskMetrics
+    let network: NetworkMetrics
+    let gpu: GPUMetrics
+    let power: PowerThermalMetrics
+    let pmu: HardwarePMUMetrics
+    let processes: [ProcessEntry]
+    let historyPoint: HistoryPoint
+}
+
+/// Non-main-actor background sampler accessed exclusively on its dedicated serial queue.
+private final class BackgroundTelemetrySampler: @unchecked Sendable {
+    private var ioreportCtx: OpaquePointer?
+    private var prevCPU: mv_cpu_snapshot_t?
+    private var prevMem: mv_memory_snapshot_t?
+    private var prevDisks: [String: PrevDiskState] = [:]
+    private var prevNetIfaces: [String: PrevNetIfaceState] = [:]
+    private var prevNetProto: mv_net_protocol_t?
+    private var prevProcs: [Int32: PrevProcState] = [:]
+    private var cachedProcEntries: [ProcessEntry] = []
+    private var cachedTotalThreads: Int = 0
+    private var cachedUserIPC: Double = 0
+    private var cachedUserGIPS: Double = 0
+    private var cachedUserSampledCount: Int = 0
+    private var cachedVolumes: [VolumeMetrics] = []
+    private var lastProcSampleTime: CFAbsoluteTime = 0
+    private var prevSampleTime: CFAbsoluteTime = 0
+    private let coreLevelNames: [String]
+    private let cacheLineBytes: Double
+    private let pmuClient: PMUHelperClient
+
+    init(coreLevelNames: [String], cacheLineBytes: UInt64, pmuClient: PMUHelperClient) {
+        self.coreLevelNames = coreLevelNames
+        self.cacheLineBytes = Double(cacheLineBytes > 0 ? cacheLineBytes : 128)
+        self.pmuClient = pmuClient
+        self.ioreportCtx = mv_ioreport_create()
+    }
+
+    deinit {
+        if let ctx = ioreportCtx {
+            mv_ioreport_destroy(ctx)
+        }
+    }
+
+    func collectFrame() -> SampleFrame {
+        let now = CFAbsoluteTimeGetCurrent()
+        let dt = prevSampleTime > 0 ? max(0.02, now - prevSampleTime) : 1.0
+        prevSampleTime = now
+
+        // 1. CPU
+        var cpuSnap = mv_cpu_snapshot_t()
+        let hasCPU = mv_sample_cpu(&cpuSnap)
+
+        // 2. Memory
+        var memSnap = mv_memory_snapshot_t()
+        let hasMem = mv_sample_memory(&memSnap)
+
+        // 3. Disks (& throttled Volumes)
+        var diskSnap = mv_disk_snapshot_t()
+        let hasDisk = mv_sample_disks(&diskSnap)
+
+        let shouldSampleHeavy = (lastProcSampleTime == 0) || ((now - lastProcSampleTime) >= 0.48)
+        var volSnap = mv_volumes_snapshot_t()
+        let sampledVols = shouldSampleHeavy && mv_sample_volumes(&volSnap)
+
+        // 4. Network
+        var netSnap = mv_net_snapshot_t()
+        let hasNet = mv_sample_network(&netSnap)
+
+        // 5. GPU & Power status
+        var gpuSnap = mv_gpu_snapshot_t()
+        _ = mv_sample_gpu(&gpuSnap)
+        var pwrStatus = mv_power_status_t()
+        _ = mv_sample_power_status(&pwrStatus)
+
+        // 6. IOReport (Frequencies, Power Watts, DRAM Bandwidth)
+        var iorSnap = mv_ioreport_sample_t()
+        var hasIOR = false
+        if let ctx = ioreportCtx {
+            hasIOR = mv_ioreport_sample(ctx, &iorSnap)
+        }
+
+        // 7. Hardware PMU (kpc)
+        let pmuWire = pmuClient.latestDirectOrRemoteSample()
+        let pmuConnected = pmuClient.isConnected
+        let pmuDirect = pmuClient.isDirectRoot
+        let pmuStatusMsg = pmuClient.status
+
+        // 8. Processes (throttled to <= ~2 Hz so 0.1s chart mode stays ultra-lightweight!)
+        let maxProcs = 1024
+        var rawProcs: [mv_process_info_t] = []
+        var procCount = 0
+        let procDt = lastProcSampleTime > 0 ? max(0.05, now - lastProcSampleTime) : dt
+        if shouldSampleHeavy {
+            rawProcs = [mv_process_info_t](repeating: mv_process_info_t(), count: maxProcs)
+            procCount = Int(mv_sample_processes(&rawProcs, UInt32(maxProcs)))
+            lastProcSampleTime = now
+        }
+
+        var newCPU = CPUMetrics()
+        if hasCPU {
+            newCPU.loadAvg1 = cpuSnap.load_avg.0
+            newCPU.loadAvg5 = cpuSnap.load_avg.1
+            newCPU.loadAvg15 = cpuSnap.load_avg.2
+            newCPU.uptimeSeconds = cpuSnap.uptime_seconds
+            newCPU.processCount = Int(cpuSnap.process_count)
+
+            let nCores = min(Int(cpuSnap.core_count), Int(MV_MAX_CORES))
+            var sumUser: Double = 0
+            var sumSys: Double = 0
+            var sumIdle: Double = 0
+            var coreList: [CoreCPUUsage] = []
+
+            if var prev = prevCPU {
+                withUnsafePointer(to: &cpuSnap.cores) { cPtr in
+                    cPtr.withMemoryRebound(to: mv_cpu_ticks_t.self, capacity: Int(MV_MAX_CORES)) { currArr in
+                        withUnsafePointer(to: &prev.cores) { pPtr in
+                            pPtr.withMemoryRebound(to: mv_cpu_ticks_t.self, capacity: Int(MV_MAX_CORES)) { prevArr in
+                                for i in 0..<nCores {
+                                    let dUser = currArr[i].user >= prevArr[i].user ? currArr[i].user - prevArr[i].user : 0
+                                    let dSys  = currArr[i].system >= prevArr[i].system ? currArr[i].system - prevArr[i].system : 0
+                                    let dIdle = currArr[i].idle >= prevArr[i].idle ? currArr[i].idle - prevArr[i].idle : 0
+                                    let dNice = currArr[i].nice >= prevArr[i].nice ? currArr[i].nice - prevArr[i].nice : 0
+                                    let tot = Double(dUser + dSys + dIdle + dNice)
+                                    let uPct = tot > 0 ? (Double(dUser) * 100.0 / tot) : 0
+                                    let sPct = tot > 0 ? (Double(dSys) * 100.0 / tot) : 0
+                                    let nPct = tot > 0 ? (Double(dNice) * 100.0 / tot) : 0
+                                    let iPct = tot > 0 ? (Double(dIdle) * 100.0 / tot) : 100
+
+                                    sumUser += uPct + nPct
+                                    sumSys += sPct
+                                    sumIdle += iPct
+
+                                    let lvlName = i < coreLevelNames.count ? coreLevelNames[i] : "CPU"
+                                    coreList.append(CoreCPUUsage(
+                                        id: i,
+                                        perfLevelName: lvlName,
+                                        userPercent: uPct,
+                                        systemPercent: sPct,
+                                        nicePercent: nPct,
+                                        idlePercent: iPct
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+                if nCores > 0 {
+                    newCPU.userPercent = sumUser / Double(nCores)
+                    newCPU.systemPercent = sumSys / Double(nCores)
+                    newCPU.idlePercent = sumIdle / Double(nCores)
+                    newCPU.totalPercent = min(100.0, newCPU.userPercent + newCPU.systemPercent)
+                }
+            }
+            newCPU.cores = coreList
+            prevCPU = cpuSnap
+        }
+
+        // Attach IOReport cluster frequencies
+        if hasIOR && iorSnap.cluster_count > 0 {
+            var clusters: [CPUClusterFrequency] = []
+            let count = min(Int(iorSnap.cluster_count), Int(MV_MAX_CLUSTERS))
+            withUnsafePointer(to: &iorSnap.clusters) { ptr in
+                ptr.withMemoryRebound(to: mv_cluster_freq_t.self, capacity: Int(MV_MAX_CLUSTERS)) { arr in
+                    for i in 0..<count {
+                        let cl = arr[i]
+                        clusters.append(CPUClusterFrequency(
+                            name: Self.cStr(cl.name),
+                            frequencyMHz: cl.frequency_mhz,
+                            maxFrequencyMHz: cl.max_frequency_mhz,
+                            activeResidencyPercent: cl.active_residency_pct
+                        ))
+                    }
+                }
+            }
+            newCPU.clusters = clusters
+        }
+
+        // Build Process list & aggregate user-process hardware IPC (or reuse cached between heavy ticks)
+        var procEntries: [ProcessEntry] = cachedProcEntries
+        if shouldSampleHeavy {
+            procEntries = []
+            procEntries.reserveCapacity(procCount)
+            var nextPrevProcs: [Int32: PrevProcState] = [:]
+            var totalThreads = 0
+            var aggProcInstrDelta: Double = 0
+            var aggProcCyclesDelta: Double = 0
+            var sampledIPCProcs = 0
+
+            for i in 0..<procCount {
+                let p = rawProcs[i]
+                totalThreads += Int(p.thread_count)
+                let cpuNs = p.user_time_ns + p.system_time_ns
+
+                var cpuPct = 0.0
+                var dReadRate = 0.0
+                var dWriteRate = 0.0
+                var instrRate = 0.0
+                var cyclesRate = 0.0
+                var procIPC = 0.0
+                var wakeRate = 0.0
+
+                if let prev = prevProcs[p.pid] {
+                    if cpuNs >= prev.cpuTimeNs {
+                        cpuPct = (Double(cpuNs - prev.cpuTimeNs) / (procDt * 1e9)) * 100.0
+                    }
+                    if p.disk_read_bytes >= prev.diskRead {
+                        dReadRate = Double(p.disk_read_bytes - prev.diskRead) / procDt
+                    }
+                    if p.disk_write_bytes >= prev.diskWrite {
+                        dWriteRate = Double(p.disk_write_bytes - prev.diskWrite) / procDt
+                    }
+                    if p.rusage_valid && p.instructions >= prev.instructions && p.cycles >= prev.cycles {
+                        let di = Double(p.instructions - prev.instructions)
+                        let dc = Double(p.cycles - prev.cycles)
+                        instrRate = di / procDt
+                        cyclesRate = dc / procDt
+                        if dc > 1000 {
+                            procIPC = di / dc
+                            aggProcInstrDelta += di
+                            aggProcCyclesDelta += dc
+                            sampledIPCProcs += 1
+                        }
+                    }
+                    if p.idle_wakeups >= prev.idleWakeups {
+                        wakeRate = Double(p.idle_wakeups - prev.idleWakeups) / procDt
+                    }
+                }
+
+                nextPrevProcs[p.pid] = PrevProcState(
+                    cpuTimeNs: cpuNs,
+                    diskRead: p.disk_read_bytes,
+                    diskWrite: p.disk_write_bytes,
+                    instructions: p.instructions,
+                    cycles: p.cycles,
+                    idleWakeups: p.idle_wakeups
+                )
+
+                procEntries.append(ProcessEntry(
+                    pid: p.pid,
+                    ppid: p.ppid,
+                    uid: p.uid,
+                    user: Self.cStr(p.user),
+                    name: Self.cStr(p.name),
+                    path: Self.cStr(p.path),
+                    threads: Int(p.thread_count),
+                    cpuPercent: cpuPct,
+                    memoryFootprintBytes: p.phys_footprint_bytes,
+                    rssBytes: p.rss_bytes,
+                    virtualBytes: p.virtual_bytes,
+                    wiredBytes: p.wired_bytes,
+                    diskReadBytesPerSec: dReadRate,
+                    diskWriteBytesPerSec: dWriteRate,
+                    totalDiskReadBytes: p.disk_read_bytes,
+                    totalDiskWriteBytes: p.disk_write_bytes,
+                    instructionsPerSec: instrRate,
+                    cyclesPerSec: cyclesRate,
+                    ipc: procIPC,
+                    totalInstructions: p.instructions,
+                    totalCycles: p.cycles,
+                    idleWakeupsPerSec: wakeRate,
+                    pageins: p.pageins,
+                    rusageValid: p.rusage_valid
+                ))
+            }
+            prevProcs = nextPrevProcs
+            cachedProcEntries = procEntries
+            cachedTotalThreads = totalThreads
+            cachedUserSampledCount = sampledIPCProcs
+            if aggProcCyclesDelta > 0 {
+                cachedUserIPC = aggProcInstrDelta / aggProcCyclesDelta
+                cachedUserGIPS = (aggProcInstrDelta / procDt) / 1e9
+            } else {
+                cachedUserIPC = 0
+                cachedUserGIPS = 0
+            }
+        }
+
+        newCPU.totalThreads = cachedTotalThreads
+        newCPU.userProcessesSampledCount = cachedUserSampledCount
+        newCPU.userProcessesIPC = cachedUserIPC
+        newCPU.userProcessesGIPS = cachedUserGIPS
+
+        // Build Memory Metrics
+        var newMem = MemoryMetrics()
+        if hasMem {
+            newMem.totalBytes = memSnap.total_bytes
+            newMem.activeBytes = memSnap.active_bytes
+            newMem.inactiveBytes = memSnap.inactive_bytes
+            newMem.wiredBytes = memSnap.wired_bytes
+            newMem.speculativeBytes = memSnap.speculative_bytes
+            newMem.compressorBytes = memSnap.compressor_bytes
+            newMem.compressedUncompressedBytes = memSnap.compressed_uncompressed_bytes
+            newMem.purgeableBytes = memSnap.purgeable_bytes
+            newMem.externalBytes = memSnap.external_bytes
+            newMem.internalBytes = memSnap.internal_bytes
+            newMem.freeBytes = memSnap.free_bytes
+            newMem.swapTotalBytes = memSnap.swap_total_bytes
+            newMem.swapUsedBytes = memSnap.swap_used_bytes
+            newMem.pressureLevel = Int(memSnap.memory_pressure_level)
+
+            if let prev = prevMem {
+                newMem.pageinsPerSec = Self.rate(memSnap.pageins, prev.pageins, dt)
+                newMem.pageoutsPerSec = Self.rate(memSnap.pageouts, prev.pageouts, dt)
+                newMem.compressionsPerSec = Self.rate(memSnap.compressions, prev.compressions, dt)
+                newMem.decompressionsPerSec = Self.rate(memSnap.decompressions, prev.decompressions, dt)
+                newMem.faultsPerSec = Self.rate(memSnap.faults, prev.faults, dt)
+                newMem.cowFaultsPerSec = Self.rate(memSnap.cow_faults, prev.cow_faults, dt)
+                newMem.zeroFillsPerSec = Self.rate(memSnap.zero_fills, prev.zero_fills, dt)
+                newMem.swapinsPerSec = Self.rate(memSnap.swapins, prev.swapins, dt)
+                newMem.swapoutsPerSec = Self.rate(memSnap.swapouts, prev.swapouts, dt)
+            }
+            prevMem = memSnap
+        }
+
+        if hasIOR {
+            newMem.hasIOReportDramBW = iorSnap.has_dram_bw
+            newMem.dramReadBytesPerSec = iorSnap.dram_read_bytes_per_sec
+            newMem.dramWriteBytesPerSec = iorSnap.dram_write_bytes_per_sec
+            newMem.dramTotalBytesPerSec = iorSnap.dram_total_bytes_per_sec
+
+            var chans: [BandwidthChannelMetric] = []
+            let cnt = min(Int(iorSnap.bw_channel_count), Int(MV_MAX_BW_CHANNELS))
+            withUnsafePointer(to: &iorSnap.bw_channels) { ptr in
+                ptr.withMemoryRebound(to: mv_bw_channel_t.self, capacity: Int(MV_MAX_BW_CHANNELS)) { arr in
+                    for i in 0..<cnt {
+                        let bc = arr[i]
+                        chans.append(BandwidthChannelMetric(
+                            group: Self.cStr(bc.group),
+                            subgroup: Self.cStr(bc.subgroup),
+                            name: Self.cStr(bc.name),
+                            unit: Self.cStr(bc.unit),
+                            ratePerSec: bc.rate_per_sec
+                        ))
+                    }
+                }
+            }
+            newMem.bwChannels = chans
+        }
+
+        // Build Disk Metrics
+        var newDisk = DiskMetrics()
+        if hasDisk {
+            var devList: [DiskDeviceMetrics] = []
+            var nextDisks: [String: PrevDiskState] = [:]
+            var totReadBps = 0.0, totWriteBps = 0.0, totReadIOPS = 0.0, totWriteIOPS = 0.0
+            var totReadTimeNs = 0.0, totWriteTimeNs = 0.0, totReadOps = 0.0, totWriteOps = 0.0
+
+            let cnt = min(Int(diskSnap.device_count), Int(MV_MAX_DISKS))
+            withUnsafePointer(to: &diskSnap.devices) { ptr in
+                ptr.withMemoryRebound(to: mv_disk_device_t.self, capacity: Int(MV_MAX_DISKS)) { arr in
+                    for i in 0..<cnt {
+                        let d = arr[i]
+                        let name = Self.cStr(d.name)
+                        var rBps = 0.0, wBps = 0.0, rIOPS = 0.0, wIOPS = 0.0, rLat = 0.0, wLat = 0.0
+                        if let prev = prevDisks[name] {
+                            rBps = Self.rate(d.bytes_read, prev.bytesRead, dt)
+                            wBps = Self.rate(d.bytes_written, prev.bytesWritten, dt)
+                            rIOPS = Self.rate(d.ops_read, prev.opsRead, dt)
+                            wIOPS = Self.rate(d.ops_written, prev.opsWritten, dt)
+                            let dROps = d.ops_read >= prev.opsRead ? Double(d.ops_read - prev.opsRead) : 0
+                            let dWOps = d.ops_written >= prev.opsWritten ? Double(d.ops_written - prev.opsWritten) : 0
+                            let dRT = d.read_time_ns >= prev.readTimeNs ? Double(d.read_time_ns - prev.readTimeNs) : 0
+                            let dWT = d.write_time_ns >= prev.writeTimeNs ? Double(d.write_time_ns - prev.writeTimeNs) : 0
+                            if dROps > 0 { rLat = (dRT / dROps) / 1e6 }
+                            if dWOps > 0 { wLat = (dWT / dWOps) / 1e6 }
+                            totReadTimeNs += dRT
+                            totWriteTimeNs += dWT
+                            totReadOps += dROps
+                            totWriteOps += dWOps
+                        }
+                        nextDisks[name] = PrevDiskState(
+                            bytesRead: d.bytes_read,
+                            bytesWritten: d.bytes_written,
+                            opsRead: d.ops_read,
+                            opsWritten: d.ops_written,
+                            readTimeNs: d.read_time_ns,
+                            writeTimeNs: d.write_time_ns
+                        )
+                        totReadBps += rBps
+                        totWriteBps += wBps
+                        totReadIOPS += rIOPS
+                        totWriteIOPS += wIOPS
+                        devList.append(DiskDeviceMetrics(
+                            name: name,
+                            readBytesPerSec: rBps,
+                            writeBytesPerSec: wBps,
+                            readIOPS: rIOPS,
+                            writeIOPS: wIOPS,
+                            avgReadLatencyMs: rLat,
+                            avgWriteLatencyMs: wLat,
+                            totalBytesRead: d.bytes_read,
+                            totalBytesWritten: d.bytes_written,
+                            errors: d.errors_read + d.errors_written
+                        ))
+                    }
+                }
+            }
+            prevDisks = nextDisks
+            newDisk.devices = devList
+            newDisk.readBytesPerSec = totReadBps
+            newDisk.writeBytesPerSec = totWriteBps
+            newDisk.readIOPS = totReadIOPS
+            newDisk.writeIOPS = totWriteIOPS
+            if totReadOps > 0 { newDisk.avgReadLatencyMs = (totReadTimeNs / totReadOps) / 1e6 }
+            if totWriteOps > 0 { newDisk.avgWriteLatencyMs = (totWriteTimeNs / totWriteOps) / 1e6 }
+        }
+
+        // Graceful fallback: if IOBlockStorageDriver stats are unavailable (e.g. sandboxed),
+        // aggregate live disk I/O from per-process rusage counters.
+        if newDisk.devices.isEmpty {
+            let pRead = procEntries.reduce(0.0) { $0 + $1.diskReadBytesPerSec }
+            let pWrite = procEntries.reduce(0.0) { $0 + $1.diskWriteBytesPerSec }
+            newDisk.readBytesPerSec = pRead
+            newDisk.writeBytesPerSec = pWrite
+        }
+
+        // Volumes (reuse cached between throttled ticks)
+        if sampledVols {
+            var vols: [VolumeMetrics] = []
+            let vCnt = min(Int(volSnap.volume_count), Int(MV_MAX_VOLUMES))
+            withUnsafePointer(to: &volSnap.volumes) { ptr in
+                ptr.withMemoryRebound(to: mv_volume_info_t.self, capacity: Int(MV_MAX_VOLUMES)) { arr in
+                    for i in 0..<vCnt {
+                        let v = arr[i]
+                        vols.append(VolumeMetrics(
+                            mountPoint: Self.cStr(v.mount_point),
+                            deviceName: Self.cStr(v.device_name),
+                            fsType: Self.cStr(v.fs_type),
+                            totalBytes: v.total_bytes,
+                            freeBytes: v.free_bytes,
+                            availableBytes: v.available_bytes
+                        ))
+                    }
+                }
+            }
+            cachedVolumes = vols
+        }
+        newDisk.volumes = cachedVolumes
+
+        // Build Network Metrics
+        var newNet = NetworkMetrics()
+        if hasNet {
+            var ifList: [NetworkInterfaceMetrics] = []
+            var nextIfaces: [String: PrevNetIfaceState] = [:]
+            var totRxBps = 0.0, totTxBps = 0.0, totRxPps = 0.0, totTxPps = 0.0
+            var totRxBytes: UInt64 = 0, totTxBytes: UInt64 = 0
+
+            let cnt = min(Int(netSnap.iface_count), Int(MV_MAX_IFACES))
+            withUnsafePointer(to: &netSnap.ifaces) { ptr in
+                ptr.withMemoryRebound(to: mv_net_iface_t.self, capacity: Int(MV_MAX_IFACES)) { arr in
+                    for i in 0..<cnt {
+                        let f = arr[i]
+                        let name = Self.cStr(f.name)
+                        var rxBps = 0.0, txBps = 0.0, rxPps = 0.0, txPps = 0.0
+                        if let prev = prevNetIfaces[name] {
+                            rxBps = Self.rate(f.ibytes, prev.ibytes, dt)
+                            txBps = Self.rate(f.obytes, prev.obytes, dt)
+                            rxPps = Self.rate(f.ipackets, prev.ipackets, dt)
+                            txPps = Self.rate(f.opackets, prev.opackets, dt)
+                        }
+                        nextIfaces[name] = PrevNetIfaceState(
+                            ibytes: f.ibytes, obytes: f.obytes, ipackets: f.ipackets, opackets: f.opackets
+                        )
+                        if !f.is_loopback && f.is_up {
+                            totRxBps += rxBps
+                            totTxBps += txBps
+                            totRxPps += rxPps
+                            totTxPps += txPps
+                            totRxBytes += f.ibytes
+                            totTxBytes += f.obytes
+                        }
+                        ifList.append(NetworkInterfaceMetrics(
+                            name: name,
+                            ipv4: Self.cStr(f.ipv4),
+                            ipv6: Self.cStr(f.ipv6),
+                            isUp: f.is_up,
+                            isRunning: f.is_running,
+                            isLoopback: f.is_loopback,
+                            mtu: f.mtu,
+                            baudrate: f.baudrate,
+                            rxBytesPerSec: rxBps,
+                            txBytesPerSec: txBps,
+                            rxPacketsPerSec: rxPps,
+                            txPacketsPerSec: txPps,
+                            totalRxBytes: f.ibytes,
+                            totalTxBytes: f.obytes,
+                            errors: f.ierrors + f.oerrors,
+                            drops: f.iqdrops
+                        ))
+                    }
+                }
+            }
+            prevNetIfaces = nextIfaces
+            newNet.interfaces = ifList.sorted {
+                ($0.rxBytesPerSec + $0.txBytesPerSec) > ($1.rxBytesPerSec + $1.txBytesPerSec)
+            }
+            newNet.rxBytesPerSec = totRxBps
+            newNet.txBytesPerSec = totTxBps
+            newNet.rxPacketsPerSec = totRxPps
+            newNet.txPacketsPerSec = totTxPps
+            newNet.totalRxBytes = totRxBytes
+            newNet.totalTxBytes = totTxBytes
+
+            if netSnap.protocols.valid {
+                var pm = NetworkProtocolMetrics()
+                pm.valid = true
+                pm.totalTcpRetransmits = netSnap.protocols.tcp_retransmit_packets
+                pm.totalTcpTxPackets = netSnap.protocols.tcp_tx_packets
+                if let prev = prevNetProto, prev.valid {
+                    pm.tcpTxPacketsPerSec = Self.rate(netSnap.protocols.tcp_tx_packets, prev.tcp_tx_packets, dt)
+                    pm.tcpRxPacketsPerSec = Self.rate(netSnap.protocols.tcp_rx_packets, prev.tcp_rx_packets, dt)
+                    pm.tcpRetransmitPacketsPerSec = Self.rate(netSnap.protocols.tcp_retransmit_packets, prev.tcp_retransmit_packets, dt)
+                    if pm.tcpTxPacketsPerSec > 0 {
+                        pm.tcpRetransmitPercent = min(100.0, (pm.tcpRetransmitPacketsPerSec * 100.0) / pm.tcpTxPacketsPerSec)
+                    } else if pm.totalTcpTxPackets > 0 {
+                        pm.tcpRetransmitPercent = min(100.0, (Double(pm.totalTcpRetransmits) * 100.0) / Double(pm.totalTcpTxPackets))
+                    }
+                    pm.tcpConnAttemptsPerSec = Self.rate(netSnap.protocols.tcp_conn_attempts, prev.tcp_conn_attempts, dt)
+                    pm.tcpDropsPerSec = Self.rate(netSnap.protocols.tcp_drops, prev.tcp_drops, dt)
+                    pm.udpRxPacketsPerSec = Self.rate(netSnap.protocols.udp_rx_packets, prev.udp_rx_packets, dt)
+                    pm.udpTxPacketsPerSec = Self.rate(netSnap.protocols.udp_tx_packets, prev.udp_tx_packets, dt)
+                    pm.udpDropsPerSec = Self.rate(netSnap.protocols.udp_drops, prev.udp_drops, dt)
+                    pm.ipRxPacketsPerSec = Self.rate(netSnap.protocols.ip_rx_packets, prev.ip_rx_packets, dt)
+                    pm.ipTxPacketsPerSec = Self.rate(netSnap.protocols.ip_tx_packets, prev.ip_tx_packets, dt)
+                }
+                prevNetProto = netSnap.protocols
+                newNet.protocols = pm
+            }
+        }
+
+        // Build GPU & Power Metrics
+        var newGPU = GPUMetrics()
+        newGPU.valid = gpuSnap.valid
+        newGPU.model = Self.cStr(gpuSnap.model)
+        newGPU.coreCount = Int(gpuSnap.core_count)
+        newGPU.deviceUtilizationPercent = gpuSnap.device_utilization_pct
+        newGPU.rendererUtilizationPercent = gpuSnap.renderer_utilization_pct
+        newGPU.tilerUtilizationPercent = gpuSnap.tiler_utilization_pct
+        newGPU.inUseSystemMemoryBytes = gpuSnap.in_use_system_memory_bytes
+        newGPU.allocSystemMemoryBytes = gpuSnap.alloc_system_memory_bytes
+        if hasIOR {
+            newGPU.frequencyMHz = iorSnap.gpu_frequency_mhz
+            newGPU.activeResidencyPercent = iorSnap.gpu_active_residency_pct
+        }
+
+        var newPower = PowerThermalMetrics()
+        newPower.hasBattery = pwrStatus.has_battery
+        newPower.isCharging = pwrStatus.is_charging
+        newPower.onACPower = pwrStatus.on_ac_power
+        newPower.batteryPercent = Int(pwrStatus.battery_percent)
+        newPower.timeRemainingMinutes = Int(pwrStatus.time_remaining_minutes)
+
+        let ts = ProcessInfo.processInfo.thermalState
+        switch ts {
+        case .nominal:  newPower.thermalState = "Nominal";  newPower.thermalLevel = 0
+        case .fair:     newPower.thermalState = "Fair";     newPower.thermalLevel = 1
+        case .serious:  newPower.thermalState = "Serious";  newPower.thermalLevel = 2
+        case .critical: newPower.thermalState = "Critical"; newPower.thermalLevel = 3
+        @unknown default: newPower.thermalState = "Nominal"; newPower.thermalLevel = 0
+        }
+
+        if hasIOR && iorSnap.has_power_data {
+            newPower.hasPowerData = true
+            newPower.cpuWatts = iorSnap.cpu_watts
+            newPower.gpuWatts = iorSnap.gpu_watts
+            newPower.aneWatts = iorSnap.ane_watts
+            newPower.dramWatts = iorSnap.dram_watts
+            newPower.packageWatts = iorSnap.package_watts
+            newPower.smcSystemWatts = iorSnap.smc_system_watts
+            newPower.smcDCInWatts = iorSnap.smc_dcin_watts
+            newPower.smcComputeWatts = iorSnap.smc_compute_watts
+            newPower.powerSource = Self.cStr(iorSnap.power_source)
+        }
+
+        // Build Hardware PMU Metrics (using matched per-group windows & denominators!)
+        var newPMU = HardwarePMUMetrics()
+        newPMU.isActive = pmuConnected
+        newPMU.isRootDirect = pmuDirect
+        newPMU.isHelperConnected = pmuConnected && !pmuDirect
+        newPMU.statusMessage = pmuStatusMsg
+
+        if let pw = pmuWire, pw.valid {
+            let pdt = max(0.05, pw.sampleDurationSec)
+            newPMU.dbName = pw.dbName
+            newPMU.activeGroup = Int(pw.activeGroup)
+            newPMU.sampleDurationSec = pdt
+
+            let cyc = Double(pw.cycles)
+            let inst = Double(pw.instructions)
+            newPMU.totalCyclesPerSec = cyc / pdt
+            newPMU.gips = (inst / pdt) / 1e9
+            newPMU.ipc = cyc > 0 ? (inst / cyc) : 0
+            let coreDiv = max(1.0, Double(pw.coreCount))
+            newPMU.effectiveAvgGHz = (cyc / pdt) / (coreDiv * 1e9)
+
+            newPMU.hasCacheGroup = pw.hasCacheGroup
+            if pw.hasCacheGroup {
+                let cdt = max(0.05, pw.cacheDurationSec > 0 ? pw.cacheDurationSec : pdt)
+                let cKInst = max(1.0, Double(pw.cacheInstructions > 0 ? pw.cacheInstructions : pw.instructions) / 1000.0)
+
+                newPMU.l1dAccessesPerSec = Double(pw.l1dAccesses) / cdt
+                newPMU.l1dMissesPerSec = Double(pw.l1dMisses) / cdt
+                if pw.l1dAccesses > 0 {
+                    newPMU.l1dHitRatePercent = max(0, min(100, (1.0 - Double(pw.l1dMisses) / Double(pw.l1dAccesses)) * 100.0))
+                }
+                newPMU.l1dMissMPKI = Double(pw.l1dMisses) / cKInst
+                newPMU.l1dMissBandwidthBytesPerSec = newPMU.l1dMissesPerSec * cacheLineBytes
+                newPMU.l1dWritebacksPerSec = Double(pw.l1dWritebacks) / cdt
+                newPMU.l1dWritebackBandwidthBytesPerSec = newPMU.l1dWritebacksPerSec * cacheLineBytes
+
+                newPMU.l1iAccessesPerSec = Double(pw.l1iAccesses) / cdt
+                newPMU.l1iMissesPerSec = Double(pw.l1iMisses) / cdt
+                if pw.l1iAccesses > 0 {
+                    newPMU.l1iHitRatePercent = max(0, min(100, (1.0 - Double(pw.l1iMisses) / Double(pw.l1iAccesses)) * 100.0))
+                }
+                newPMU.l1iMissMPKI = Double(pw.l1iMisses) / cKInst
+
+                newPMU.l2AccessesPerSec = Double(pw.l2Accesses) / cdt
+                newPMU.l2MissesPerSec = Double(pw.l2Misses) / cdt
+                if pw.l2Accesses > 0 {
+                    newPMU.l2HitRatePercent = max(0, min(100, (1.0 - Double(pw.l2Misses) / Double(pw.l2Accesses)) * 100.0))
+                }
+                newPMU.l2MissMPKI = Double(pw.l2Misses) / cKInst
+
+                newMem.pmuL1DMissBWBytesPerSec = newPMU.l1dMissBandwidthBytesPerSec
+                newMem.pmuL1DWritebackBWBytesPerSec = newPMU.l1dWritebackBandwidthBytesPerSec
+            }
+
+            newPMU.hasSourcesGroup = pw.hasSourcesGroup
+            let sdt = max(0.05, pw.sourcesDurationSec > 0 ? pw.sourcesDurationSec : pdt)
+            newPMU.ldSrcMemsysDramPerSec = Double(pw.ldSrcMemsysDram) / sdt
+            newPMU.memsysLoadBandwidthBytesPerSec = newPMU.ldSrcMemsysDramPerSec * cacheLineBytes
+            newMem.pmuMemSysLoadBWBytesPerSec = newPMU.memsysLoadBandwidthBytesPerSec
+            if pw.hasSourcesGroup {
+                newPMU.ldSrcStoreFwdPerSec = Double(pw.ldSrcStoreFwd) / sdt
+                newPMU.ldSrcPL2PerSec = Double(pw.ldSrcPL2) / sdt
+                newPMU.ldSrcSharedL2PerSec = Double(pw.ldSrcSharedL2) / sdt
+                newPMU.ldSrcSameClusterPerSec = Double(pw.ldSrcSameCluster) / sdt
+                newPMU.ldSrcOtherClusterPerSec = Double(pw.ldSrcOtherCluster) / sdt
+                newPMU.atomicContentionFailsPerSec = Double(pw.atomicContentionFails) / sdt
+                newPMU.l2TlbDMissPerSec = Double(pw.l2TlbDMisses) / sdt
+            }
+
+            newPMU.hasPipelineGroup = pw.hasPipelineGroup
+            if pw.hasPipelineGroup {
+                let pldt = max(0.05, pw.pipelineDurationSec > 0 ? pw.pipelineDurationSec : pdt)
+                let plCyc = Double(pw.pipelineCycles > 0 ? pw.pipelineCycles : pw.cycles)
+                let plInst = Double(pw.pipelineInstructions > 0 ? pw.pipelineInstructions : pw.instructions)
+                let plKInst = max(1.0, plInst / 1000.0)
+
+                newPMU.branchesPerSec = Double(pw.branches) / pldt
+                newPMU.branchMispredictsPerSec = Double(pw.branchMispredicts) / pldt
+                if pw.branches > 0 {
+                    newPMU.branchAccuracyPercent = max(0, min(100, (1.0 - Double(pw.branchMispredicts) / Double(pw.branches)) * 100.0))
+                }
+                newPMU.branchMispredMPKI = Double(pw.branchMispredicts) / plKInst
+                newPMU.tlbDMissPerSec = Double(pw.tlbDMisses) / pldt
+                newPMU.tlbIMissPerSec = Double(pw.tlbIMisses) / pldt
+                newPMU.tlbDMissMPKI = Double(pw.tlbDMisses) / plKInst
+                newPMU.tlbIMissMPKI = Double(pw.tlbIMisses) / plKInst
+                if plCyc > 0 {
+                    newPMU.frontendStallPercent = min(100.0, Double(pw.stallFrontend) * 100.0 / plCyc)
+                    newPMU.backendStallPercent = min(100.0, Double(pw.stallBackend) * 100.0 / plCyc)
+                }
+                if plInst > 0 {
+                    newPMU.ldstSharePercent = min(100.0, Double(pw.instLdst) * 100.0 / plInst)
+                    newPMU.simdSharePercent = min(100.0, Double(pw.instSimd) * 100.0 / plInst)
+                }
+            }
+
+            newPMU.cores = pw.cores.map { c in
+                let ci = Int(c.coreIndex)
+                let lvl = ci < coreLevelNames.count ? coreLevelNames[ci] : "CPU"
+                let cCyc = Double(c.cycles)
+                let cInst = Double(c.instructions)
+                let cacheKInst = max(1.0, Double(c.cacheInstructions > 0 ? c.cacheInstructions : c.instructions) / 1000.0)
+                let pipeKInst = max(1.0, Double(c.pipelineInstructions > 0 ? c.pipelineInstructions : c.instructions) / 1000.0)
+                let coreSrcDt = max(0.05, c.sourcesDurationSec > 0 ? c.sourcesDurationSec : pdt)
+                let l1dHit = c.l1dAccesses > 0 ? max(0, min(100, (1.0 - Double(c.l1dMisses) / Double(c.l1dAccesses)) * 100.0)) : 0
+                let l2Hit = c.l2Accesses > 0 ? max(0, min(100, (1.0 - Double(c.l2Misses) / Double(c.l2Accesses)) * 100.0)) : 0
+                return CorePMUMetric(
+                    id: ci,
+                    perfLevelName: lvl,
+                    ipc: cCyc > 0 ? (cInst / cCyc) : 0,
+                    effectiveGHz: (cCyc / pdt) / 1e9,
+                    gips: (cInst / pdt) / 1e9,
+                    l1dHitRatePercent: l1dHit,
+                    l1dMissMPKI: c.cacheInstructions > 0 ? (Double(c.l1dMisses) / cacheKInst) : 0,
+                    l2HitRatePercent: l2Hit,
+                    memsysLoadsPerSec: Double(c.memsysLoads) / coreSrcDt,
+                    branchMispredMPKI: c.pipelineInstructions > 0 ? (Double(c.branchMispredicts) / pipeKInst) : 0,
+                    tlbDMissMPKI: c.pipelineInstructions > 0 ? (Double(c.tlbDMisses) / pipeKInst) : 0
+                )
+            }
+        }
+
+        let effectiveIPC = newPMU.isActive ? newPMU.ipc : newCPU.userProcessesIPC
+        let point = HistoryPoint(
+            timestamp: Date(),
+            cpuTotal: newCPU.totalPercent,
+            cpuUser: newCPU.userPercent,
+            cpuSystem: newCPU.systemPercent,
+            memoryUsedPercent: newMem.usedPercent,
+            memoryBandwidthGBs: newMem.effectiveBandwidthBytesPerSec / 1e9,
+            dramReadGBs: newMem.dramReadBytesPerSec / 1e9,
+            dramWriteGBs: newMem.dramWriteBytesPerSec / 1e9,
+            diskReadMBs: newDisk.readBytesPerSec / 1e6,
+            diskWriteMBs: newDisk.writeBytesPerSec / 1e6,
+            diskTotalIOPS: newDisk.readIOPS + newDisk.writeIOPS,
+            netRxMBs: newNet.rxBytesPerSec / 1e6,
+            netTxMBs: newNet.txBytesPerSec / 1e6,
+            gpuPercent: newGPU.deviceUtilizationPercent,
+            packageWatts: newPower.packageWatts,
+            cpuWatts: newPower.cpuWatts,
+            gpuWatts: newPower.gpuWatts,
+            ipc: effectiveIPC,
+            l1dHitRate: newPMU.l1dHitRatePercent,
+            l1iHitRate: newPMU.l1iHitRatePercent,
+            l2HitRate: newPMU.l2HitRatePercent,
+            branchAccuracy: newPMU.branchAccuracyPercent
+        )
+
+        return SampleFrame(
+            cpu: newCPU,
+            memory: newMem,
+            disk: newDisk,
+            network: newNet,
+            gpu: newGPU,
+            power: newPower,
+            pmu: newPMU,
+            processes: procEntries,
+            historyPoint: point
+        )
+    }
+
+    private static func rate(_ curr: UInt64, _ prev: UInt64, _ dt: Double) -> Double {
+        guard curr >= prev, dt > 0 else { return 0 }
+        return Double(curr - prev) / dt
+    }
+
+    private static func cStr<T>(_ tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+            return String(cString: base)
+        }
+    }
+}
+
+@MainActor
+final class TelemetryStore: ObservableObject {
+    @Published var hardware = SystemHardwareInfo()
+    @Published var cpu = CPUMetrics()
+    @Published var memory = MemoryMetrics()
+    @Published var disk = DiskMetrics()
+    @Published var network = NetworkMetrics()
+    @Published var gpu = GPUMetrics()
+    @Published var power = PowerThermalMetrics()
+    @Published var pmu = HardwarePMUMetrics()
+    @Published var processes: [ProcessEntry] = []
+    @Published var history: [HistoryPoint] = []
+
+    @Published var sampleInterval: Double = 1.0 {
+        didSet {
+            pmuClient.setIntervalMs(Int(sampleInterval * 1000))
+            restartTimer()
+        }
+    }
+    @Published var isPaused: Bool = false
+    @Published var pmuMode: PMUMode = .allMux {
+        didSet {
+            pmuClient.setMode(pmuMode)
+        }
+    }
+    @Published var isEnablingPMU: Bool = false
+
+    let maxHistory = 120
+    private let sampleQueue = DispatchQueue(label: "com.macview.telemetry.sampler", qos: .userInitiated)
+    private var timer: DispatchSourceTimer?
+    private let pmuClient = PMUHelperClient()
+    private var sampler: BackgroundTelemetrySampler?
+
+    init() {
+        let (info, levelNames) = Self.loadSystemInfo()
+        self.hardware = info
+
+        if pmuClient.isDirectRoot {
+            self.pmu.isRootDirect = true
+            self.pmu.isActive = pmuClient.isConnected
+            self.pmu.statusMessage = pmuClient.status
+        }
+
+        let client = self.pmuClient
+        let cacheLine = info.cacheLineBytes
+        self.sampler = BackgroundTelemetrySampler(
+            coreLevelNames: levelNames,
+            cacheLineBytes: cacheLine,
+            pmuClient: client
+        )
+        restartTimer()
+    }
+
+    deinit {
+        timer?.cancel()
+        pmuClient.disconnect()
+    }
+
+    func shutdown() {
+        timer?.cancel()
+        timer = nil
+        pmuClient.disconnect()
+    }
+
+    func enablePMU() {
+        guard !isEnablingPMU else { return }
+        isEnablingPMU = true
+        pmuClient.enableWithAdminPrivileges { [weak self] success, message in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.isEnablingPMU = false
+                self.pmu.statusMessage = message
+                self.pmu.isHelperConnected = success && !self.pmuClient.isDirectRoot
+                self.pmu.isActive = success
+            }
+        }
+    }
+
+    func disablePMU() {
+        pmuClient.disconnect()
+        pmu.isActive = false
+        pmu.isHelperConnected = false
+        pmu.isRootDirect = false
+        pmu.statusMessage = "Hardware PMU counters disabled"
+    }
+
+    func terminateProcess(pid: Int32, force: Bool) -> Bool {
+        let sig = force ? SIGKILL : SIGTERM
+        return kill(pid, sig) == 0
+    }
+
+    func buildExportSnapshot() -> ExportSnapshot {
+        ExportSnapshot(
+            capturedAt: Date(),
+            hardware: hardware,
+            cpu: cpu,
+            memory: memory,
+            disk: disk,
+            network: network,
+            gpu: gpu,
+            power: power,
+            pmu: pmu,
+            topProcesses: Array(processes.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(30))
+        )
+    }
+
+    private func restartTimer() {
+        timer?.cancel()
+        guard let sampler = self.sampler else { return }
+        let t = DispatchSource.makeTimerSource(queue: sampleQueue)
+        let intervalMs = max(100, Int(sampleInterval * 1000))
+        t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(intervalMs))
+        t.setEventHandler { [weak self] in
+            let frame = sampler.collectFrame()
+            Task { @MainActor [weak self] in
+                guard let self = self, !self.isPaused else { return }
+                self.cpu = frame.cpu
+                self.memory = frame.memory
+                self.disk = frame.disk
+                self.network = frame.network
+                self.gpu = frame.gpu
+                self.power = frame.power
+                self.pmu = frame.pmu
+                self.processes = frame.processes
+                self.history.append(frame.historyPoint)
+                if self.history.count > self.maxHistory {
+                    self.history.removeFirst(self.history.count - self.maxHistory)
+                }
+            }
+        }
+        t.resume()
+        timer = t
+    }
+
+    private static func loadSystemInfo() -> (SystemHardwareInfo, [String]) {
+        var raw = mv_system_info_t()
+        guard mv_get_system_info(&raw) else { return (SystemHardwareInfo(), []) }
+
+        var info = SystemHardwareInfo()
+        info.cpuBrand = cStr(raw.cpu_brand)
+        info.modelID = cStr(raw.model_id)
+        info.arch = cStr(raw.arch)
+        info.osVersion = cStr(raw.os_version)
+        info.gpuModel = cStr(raw.gpu_model)
+        info.gpuCoreCount = Int(raw.gpu_core_count)
+        info.totalMemoryBytes = raw.total_memory_bytes
+        info.pageSizeBytes = raw.page_size_bytes
+        info.cacheLineBytes = raw.cache_line_bytes
+        info.physicalCPUCount = Int(raw.physical_cpu_count)
+        info.logicalCPUCount = Int(raw.logical_cpu_count)
+        info.hasSME = raw.has_sme
+        info.hasSME2 = raw.has_sme2
+        info.hasMTE = raw.has_mte
+        info.isAppleSilicon = raw.is_apple_silicon
+
+        var dbNameBuf = [CChar](repeating: 0, count: 64)
+        info.kpepEventCount = Int(mv_pmu_available_event_count(&dbNameBuf, dbNameBuf.count))
+        info.kpepDBName = String(cString: dbNameBuf)
+
+        var levels: [PerfLevelInfo] = []
+        var levelNamesPerCore: [String] = []
+        let lvlCount = min(Int(raw.perf_level_count), Int(MV_MAX_PERF_LEVELS))
+        withUnsafePointer(to: &raw.perf_levels) { ptr in
+            ptr.withMemoryRebound(to: mv_perf_level_t.self, capacity: Int(MV_MAX_PERF_LEVELS)) { arr in
+                for i in 0..<lvlCount {
+                    let pl = arr[i]
+                    let name = cStr(pl.name)
+                    levels.append(PerfLevelInfo(
+                        id: i,
+                        name: name,
+                        physicalCPUs: Int(pl.physical_cpus),
+                        logicalCPUs: Int(pl.logical_cpus),
+                        l1iCacheBytes: pl.l1i_cache_bytes,
+                        l1dCacheBytes: pl.l1d_cache_bytes,
+                        l2CacheBytes: pl.l2_cache_bytes,
+                        cpusPerL2: Int(pl.cpus_per_l2)
+                    ))
+                    for _ in 0..<Int(pl.logical_cpus) {
+                        levelNamesPerCore.append(name)
+                    }
+                }
+            }
+        }
+        info.perfLevels = levels
+        return (info, levelNamesPerCore)
+    }
+
+    private static func cStr<T>(_ tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+            return String(cString: base)
+        }
+    }
+}
