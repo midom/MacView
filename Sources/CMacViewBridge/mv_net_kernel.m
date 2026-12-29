@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <CoreWLAN/CoreWLAN.h>
+#import <CoreAudio/CoreAudio.h>
 #include <dlfcn.h>
 #include <libproc.h>
 #include <sys/proc_info.h>
@@ -433,4 +434,187 @@ bool mv_sample_kernel_activity(mv_kernel_activity_t *out) {
     }
     free(pids);
     return out->valid;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live CoreAudio Devices & Active Audio Processes (zero-root)
+// ---------------------------------------------------------------------------
+
+static const char *audio_transport_name(UInt32 t) {
+    switch (t) {
+        case kAudioDeviceTransportTypeBuiltIn:       return "Built-in";
+        case kAudioDeviceTransportTypeUSB:           return "USB";
+        case kAudioDeviceTransportTypeBluetooth:     return "Bluetooth";
+        case kAudioDeviceTransportTypeBluetoothLE:   return "Bluetooth LE";
+        case kAudioDeviceTransportTypeHDMI:          return "HDMI";
+        case kAudioDeviceTransportTypeDisplayPort:   return "DisplayPort";
+        case kAudioDeviceTransportTypeAirPlay:       return "AirPlay";
+        case kAudioDeviceTransportTypeThunderbolt:   return "Thunderbolt";
+        case kAudioDeviceTransportTypeAggregate:     return "Aggregate";
+        case kAudioDeviceTransportTypeVirtual:       return "Virtual";
+        case kAudioDeviceTransportTypePCI:           return "PCI";
+        case kAudioDeviceTransportTypeContinuityCaptureWired:
+        case kAudioDeviceTransportTypeContinuityCaptureWireless: return "Continuity";
+        default:                                     return "Audio";
+    }
+}
+
+static bool device_has_scope_streams(AudioDeviceID dev, AudioObjectPropertyScope scope) {
+    AudioObjectPropertyAddress prop = { kAudioDevicePropertyStreams, scope, kAudioObjectPropertyElementMain };
+    UInt32 sz = 0;
+    return (AudioObjectGetPropertyDataSize(dev, &prop, 0, NULL, &sz) == noErr && sz > 0);
+}
+
+bool mv_sample_coreaudio(mv_coreaudio_snapshot_t *out_snap) {
+    if (!out_snap) return false;
+    memset(out_snap, 0, sizeof(*out_snap));
+
+    AudioDeviceID defOut = 0, defIn = 0;
+    UInt32 dsz = sizeof(AudioDeviceID);
+    AudioObjectPropertyAddress defOutProp = { kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &defOutProp, 0, NULL, &dsz, &defOut);
+
+    dsz = sizeof(AudioDeviceID);
+    AudioObjectPropertyAddress defInProp = { kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &defInProp, 0, NULL, &dsz, &defIn);
+
+    AudioObjectPropertyAddress devListProp = { kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devListProp, 0, NULL, &sz) == noErr && sz > 0) {
+        UInt32 count = sz / sizeof(AudioDeviceID);
+        AudioDeviceID *devs = (AudioDeviceID *)calloc(count, sizeof(AudioDeviceID));
+        if (devs) {
+            if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devListProp, 0, NULL, &sz, devs) == noErr) {
+                for (UInt32 i = 0; i < count && out_snap->device_count < MV_MAX_AUDIO_DEVICES; i++) {
+                    AudioDeviceID d = devs[i];
+                    mv_audio_device_t *ad = &out_snap->devices[out_snap->device_count++];
+                    memset(ad, 0, sizeof(*ad));
+                    ad->device_id = (uint32_t)d;
+                    ad->is_default_output = (d == defOut && defOut != 0);
+                    ad->is_default_input = (d == defIn && defIn != 0);
+                    ad->has_output = device_has_scope_streams(d, kAudioObjectPropertyScopeOutput);
+                    ad->has_input = device_has_scope_streams(d, kAudioObjectPropertyScopeInput);
+
+                    CFStringRef nameRef = NULL;
+                    UInt32 nsz = sizeof(nameRef);
+                    AudioObjectPropertyAddress np = { kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    if (AudioObjectGetPropertyData(d, &np, 0, NULL, &nsz, &nameRef) == noErr && nameRef) {
+                        CFStringGetCString(nameRef, ad->name, sizeof(ad->name), kCFStringEncodingUTF8);
+                        CFRelease(nameRef);
+                    }
+                    if (ad->name[0] == '\0') {
+                        snprintf(ad->name, sizeof(ad->name), "Audio Device %u", (unsigned)d);
+                    }
+
+                    UInt32 transport = 0;
+                    UInt32 tsz = sizeof(transport);
+                    AudioObjectPropertyAddress tp = { kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    if (AudioObjectGetPropertyData(d, &tp, 0, NULL, &tsz, &transport) == noErr) {
+                        strncpy(ad->transport, audio_transport_name(transport), sizeof(ad->transport) - 1);
+                    } else {
+                        strncpy(ad->transport, "Audio", sizeof(ad->transport) - 1);
+                    }
+
+                    UInt32 running = 0;
+                    UInt32 rsz = sizeof(running);
+                    AudioObjectPropertyAddress rp = { kAudioDevicePropertyDeviceIsRunningSomewhere, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    if (AudioObjectGetPropertyData(d, &rp, 0, NULL, &rsz, &running) == noErr) {
+                        ad->is_running = (running != 0);
+                    }
+
+                    Float64 nomSR = 0, actSR = 0;
+                    UInt32 srsz = sizeof(Float64);
+                    AudioObjectPropertyAddress nsrp = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    if (AudioObjectGetPropertyData(d, &nsrp, 0, NULL, &srsz, &nomSR) == noErr) {
+                        ad->nominal_sample_rate_hz = nomSR;
+                    }
+                    srsz = sizeof(Float64);
+                    AudioObjectPropertyAddress asrp = { kAudioDevicePropertyActualSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    if (AudioObjectGetPropertyData(d, &asrp, 0, NULL, &srsz, &actSR) == noErr && actSR > 0) {
+                        ad->actual_sample_rate_hz = actSR;
+                    } else {
+                        ad->actual_sample_rate_hz = nomSR;
+                    }
+
+                    AudioObjectPropertyScope scope = ad->has_output ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
+
+                    AudioStreamBasicDescription asbd;
+                    memset(&asbd, 0, sizeof(asbd));
+                    UInt32 fsz = sizeof(asbd);
+                    AudioObjectPropertyAddress fp = { kAudioDevicePropertyStreamFormat, scope, kAudioObjectPropertyElementMain };
+                    if (AudioObjectGetPropertyData(d, &fp, 0, NULL, &fsz, &asbd) == noErr) {
+                        ad->channels = asbd.mChannelsPerFrame;
+                        ad->bits_per_channel = asbd.mBitsPerChannel;
+                    }
+
+                    UInt32 bufFrames = 0, latFrames = 0, safetyFrames = 0;
+                    UInt32 u32sz = sizeof(UInt32);
+                    AudioObjectPropertyAddress bfp = { kAudioDevicePropertyBufferFrameSize, scope, kAudioObjectPropertyElementMain };
+                    AudioObjectGetPropertyData(d, &bfp, 0, NULL, &u32sz, &bufFrames);
+
+                    u32sz = sizeof(UInt32);
+                    AudioObjectPropertyAddress lp = { kAudioDevicePropertyLatency, scope, kAudioObjectPropertyElementMain };
+                    AudioObjectGetPropertyData(d, &lp, 0, NULL, &u32sz, &latFrames);
+
+                    u32sz = sizeof(UInt32);
+                    AudioObjectPropertyAddress sfp = { kAudioDevicePropertySafetyOffset, scope, kAudioObjectPropertyElementMain };
+                    AudioObjectGetPropertyData(d, &sfp, 0, NULL, &u32sz, &safetyFrames);
+
+                    ad->buffer_frames = bufFrames;
+                    ad->latency_frames = latFrames;
+                    ad->safety_offset_frames = safetyFrames;
+
+                    double sr = ad->nominal_sample_rate_hz > 0 ? ad->nominal_sample_rate_hz : 48000.0;
+                    ad->total_latency_ms = ((double)(bufFrames + latFrames + safetyFrames) / sr) * 1000.0;
+                    if (ad->channels > 0 && ad->bits_per_channel > 0) {
+                        ad->pcm_bitrate_bps = sr * (double)ad->channels * (double)ad->bits_per_channel;
+                    }
+                }
+                out_snap->valid = (out_snap->device_count > 0);
+            }
+            free(devs);
+        }
+    }
+
+    // Active audio streaming processes (macOS 14.2+ CoreAudio Process Object List)
+    AudioObjectPropertyAddress procListProp = { kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    UInt32 psz = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &procListProp, 0, NULL, &psz) == noErr && psz > 0) {
+        UInt32 n = psz / sizeof(AudioObjectID);
+        AudioObjectID *objs = (AudioObjectID *)calloc(n, sizeof(AudioObjectID));
+        if (objs) {
+            if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &procListProp, 0, NULL, &psz, objs) == noErr) {
+                for (UInt32 i = 0; i < n && out_snap->active_proc_count < MV_MAX_AUDIO_PROCS; i++) {
+                    UInt32 outRun = 0, inRun = 0;
+                    UInt32 rsz = sizeof(UInt32);
+                    AudioObjectPropertyAddress aOut = { kAudioProcessPropertyIsRunningOutput, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    AudioObjectGetPropertyData(objs[i], &aOut, 0, NULL, &rsz, &outRun);
+
+                    rsz = sizeof(UInt32);
+                    AudioObjectPropertyAddress aIn = { kAudioProcessPropertyIsRunningInput, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    AudioObjectGetPropertyData(objs[i], &aIn, 0, NULL, &rsz, &inRun);
+
+                    if (!outRun && !inRun) continue;
+
+                    pid_t pid = 0;
+                    UInt32 pidsz = sizeof(pid);
+                    AudioObjectPropertyAddress aPid = { kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    AudioObjectGetPropertyData(objs[i], &aPid, 0, NULL, &pidsz, &pid);
+
+                    mv_audio_proc_t *ap = &out_snap->active_procs[out_snap->active_proc_count++];
+                    memset(ap, 0, sizeof(*ap));
+                    ap->pid = (int32_t)pid;
+                    ap->is_running_output = (outRun != 0);
+                    ap->is_running_input = (inRun != 0);
+                    proc_name(pid, ap->name, sizeof(ap->name));
+                    if (ap->name[0] == '\0') {
+                        snprintf(ap->name, sizeof(ap->name), "PID %d", (int)pid);
+                    }
+                }
+            }
+            free(objs);
+        }
+    }
+
+    return out_snap->valid;
 }

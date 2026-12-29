@@ -626,7 +626,7 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     // Media, Display & Bus order-independent BW accumulators (sum(avgGBs * events) / refDiv)
     __block double media_avd_ws = 0.0, media_ave_ws = 0.0, media_prores_ws = 0.0;
     __block double media_msr_ws = 0.0, media_scodec_ws = 0.0, media_jpeg_ws = 0.0;
-    __block double disp_int_ws = 0.0, disp_ext_ws = 0.0;
+    __block double disp_int_ws = 0.0, disp_ext_ws = 0.0, disp_rt_ws = 0.0;
     __block double bus_atc0_ws = 0.0, bus_atc1_ws = 0.0, bus_atc2_ws = 0.0, bus_atc3_ws = 0.0;
     __block double bus_pcie_ws = 0.0, bus_ans_ws = 0.0;
     __block double em_pcie_w = 0.0;
@@ -852,6 +852,9 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
                         bus_atc3_ws += ws; out->has_bus_stats = true;
                     } else if (strstr(name, "PCIE") != NULL) {
                         bus_pcie_ws += ws; out->has_bus_stats = true;
+                    } else if (strstr(name, " RT") != NULL && aboveFloor > 0.0) {
+                        // Real-time isochronous DisplayPort-over-Thunderbolt streams (e.g. SOC-NI3 RT / SOC-NI5 RT)
+                        disp_rt_ws += ws; out->has_media_stats = true;
                     }
                 }
                 return 0;
@@ -1180,6 +1183,27 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
 
     CFRelease(delta);
 
+    // Also inspect current (non-delta) Speaker sample for instantaneous gauge values (sample rate / margins)
+    if (ctx->prev_sample) {
+        ctx->iterate(ctx->prev_sample, ^int(CFDictionaryRef ch) {
+            CFStringRef gRef  = ctx->getGroup ? ctx->getGroup(ch) : NULL;
+            CFStringRef sgRef = ctx->getSubGroup ? ctx->getSubGroup(ch) : NULL;
+            if (!gRef || !sgRef) return 0;
+            char group[48] = {0}, subgroup[64] = {0};
+            CFStringGetCString(gRef, group, sizeof(group), kCFStringEncodingUTF8);
+            if (strcmp(group, "Speaker") != 0) return 0;
+            if ((ctx->getFormat ? ctx->getFormat(ch) : 0) != 1) return 0;
+            CFStringGetCString(sgRef, subgroup, sizeof(subgroup), kCFStringEncodingUTF8);
+            int64_t val = ctx->getSimpleInt(ch, 0);
+            if (val > 0) {
+                if (strcmp(subgroup, "Approximate samplerate") == 0) out->audio_sample_rate_hz = (double)val;
+                else if (strcmp(subgroup, "Input DMA Margin") == 0) out->audio_input_dma_margin = (double)val;
+                else if (strcmp(subgroup, "Output DMA Margin") == 0) out->audio_output_dma_margin = (double)val;
+            }
+            return 0;
+        });
+    }
+
     // Normalize order-independent PMP0 weighted sums by pmp_ref_events
     double refDiv = (pmp_ref_events > 0) ? (double)pmp_ref_events : 1.0;
 
@@ -1191,7 +1215,9 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     out->media_scodec_bps = (media_scodec_ws / refDiv) * 1e9;
     out->media_jpeg_bps   = (media_jpeg_ws / refDiv) * 1e9;
     out->display_int_bps  = (disp_int_ws / refDiv) * 1e9;
-    out->display_ext_bps  = (disp_ext_ws / refDiv) * 1e9;
+    double extAF = (disp_ext_ws / refDiv) * 1e9;
+    double extRT = (disp_rt_ws / refDiv) * 1e9;
+    out->display_ext_bps  = extAF > 0.0 ? extAF : extRT;
     out->bus_tb_atc0_bps  = (bus_atc0_ws / refDiv) * 1e9;
     out->bus_tb_atc1_bps  = (bus_atc1_ws / refDiv) * 1e9;
     out->bus_tb_atc2_bps  = (bus_atc2_ws / refDiv) * 1e9;

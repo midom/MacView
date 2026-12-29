@@ -47,14 +47,13 @@ struct MediaBusesAudioView: View {
 
                     MetricCard(
                         title: "Real-Time Audio",
-                        value: store.mediaBuses.audioSampleRateHz > 0
-                            ? String(format: "%.1f kHz", store.mediaBuses.audioSampleRateHz / 1000.0)
+                        value: store.mediaBuses.effectiveAudioSampleRateHz > 0
+                            ? String(format: "%.1f kHz", store.mediaBuses.effectiveAudioSampleRateHz / 1000.0)
                             : (store.mediaBuses.hasAudioStats ? "Idle" : "—"),
-                        subtitle: store.mediaBuses.hasAudioStats
-                            ? "XRuns: \(store.mediaBuses.audioXRunsDelta) • Out Margin \(String(format: "%.0f", store.mediaBuses.audioOutputDMAMargin))"
-                            : "IOAudio2 DMA telemetry",
-                        icon: "waveform",
-                        accent: store.mediaBuses.audioXRunsDelta > 0 ? .red : .teal
+                        subtitle: audioKPISubtitle,
+                        icon: store.mediaBuses.isAudioPlaying ? "speaker.wave.3.fill" : "waveform",
+                        accent: store.mediaBuses.audioXRunsDelta > 0 ? .red : (store.mediaBuses.isAudioPlaying ? .green : .teal),
+                        badge: store.mediaBuses.isAudioPlaying ? "PLAYING" : (store.mediaBuses.hasAudioStats ? "IDLE" : nil)
                     )
                 }
 
@@ -197,50 +196,188 @@ struct MediaBusesAudioView: View {
                     }
 
                     SectionCard(
-                        title: "Real-Time Audio / IOAudio2 DMA",
-                        subtitle: "IOReport Speaker engine sample rate, buffer safety margins & dropout XRuns",
+                        title: "Real-Time Audio (CoreAudio & IOAudio2)",
+                        subtitle: "Active output/input hardware, PCM format, buffer latency, streaming apps & XRuns",
                         icon: "waveform.and.mic",
-                        accent: .teal
+                        accent: store.mediaBuses.isAudioPlaying ? .green : .teal
                     ) {
-                        VStack(spacing: 10) {
+                        Text(store.mediaBuses.isAudioPlaying ? "ACTIVE STREAM" : "IDLE")
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background((store.mediaBuses.isAudioPlaying ? Color.green : Color.secondary).opacity(0.16), in: Capsule())
+                            .foregroundStyle(store.mediaBuses.isAudioPlaying ? .green : .secondary)
+                    } content: {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if let dev = store.mediaBuses.primaryAudioDevice {
+                                KeyValueRow(
+                                    label: "Active / Default Device",
+                                    value: "\(dev.name) (\(dev.transport))",
+                                    valueColor: dev.isRunning ? .green : .primary
+                                )
+                                KeyValueRow(
+                                    label: "Sample Rate (Nominal / Actual)",
+                                    value: String(format: "%.1f kHz / %.0f Hz", dev.nominalSampleRateHz / 1000.0, dev.actualSampleRateHz)
+                                )
+                                if dev.channels > 0 && dev.bitsPerChannel > 0 {
+                                    KeyValueRow(
+                                        label: "Hardware PCM Format",
+                                        value: String(format: "%d ch • %d-bit (%.2f Mbps)", dev.channels, dev.bitsPerChannel, dev.pcmBitrateBps / 1e6)
+                                    )
+                                }
+                                KeyValueRow(
+                                    label: "Buffer / Pipeline Latency",
+                                    value: String(format: "%d frames • %.2f ms total", dev.bufferFrames, dev.totalLatencyMs)
+                                )
+                                KeyValueRow(
+                                    label: "Device / Safety Offset",
+                                    value: "\(dev.latencyFrames) / \(dev.safetyOffsetFrames) frames"
+                                )
+                            } else {
+                                KeyValueRow(
+                                    label: "Hardware Sample Rate",
+                                    value: store.mediaBuses.audioSampleRateHz > 0
+                                        ? String(format: "%.1f kHz", store.mediaBuses.audioSampleRateHz / 1000.0)
+                                        : "—"
+                                )
+                            }
+
                             KeyValueRow(
-                                label: "Telemetry Status",
-                                value: store.mediaBuses.hasAudioStats ? "Active" : "Standby",
-                                valueColor: store.mediaBuses.hasAudioStats ? .green : .secondary
-                            )
-                            KeyValueRow(
-                                label: "Hardware Sample Rate",
-                                value: store.mediaBuses.audioSampleRateHz > 0
-                                    ? String(format: "%.1f kHz", store.mediaBuses.audioSampleRateHz / 1000.0)
-                                    : "—"
-                            )
-                            KeyValueRow(
-                                label: "Output DMA Margin",
-                                value: store.mediaBuses.audioOutputDMAMargin > 0
-                                    ? String(format: "%.1f", store.mediaBuses.audioOutputDMAMargin)
-                                    : "—"
-                            )
-                            KeyValueRow(
-                                label: "Input DMA Margin",
-                                value: store.mediaBuses.audioInputDMAMargin > 0
-                                    ? String(format: "%.1f", store.mediaBuses.audioInputDMAMargin)
-                                    : "—"
-                            )
-                            KeyValueRow(
-                                label: "Buffer XRuns (Last Interval)",
+                                label: "Built-in IOAudio2 XRuns",
                                 value: "\(store.mediaBuses.audioXRunsDelta)",
                                 valueColor: store.mediaBuses.audioXRunsDelta > 0 ? .red : .green
                             )
-                            Divider()
-                            Text("XRuns indicate real-time audio DMA underruns/overruns (audible clicks or dropouts). Output/Input DMA margins appear while an audio stream is active.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                            if store.mediaBuses.audioOutputDMAMargin > 0 || store.mediaBuses.audioInputDMAMargin > 0 {
+                                KeyValueRow(
+                                    label: "IOAudio2 DMA Margin (Out / In)",
+                                    value: String(format: "%.0f / %.0f", store.mediaBuses.audioOutputDMAMargin, store.mediaBuses.audioInputDMAMargin)
+                                )
+                            }
+
+                            if !store.mediaBuses.activeAudioProcesses.isEmpty {
+                                Divider()
+                                Text("Active Streaming Apps")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                ForEach(store.mediaBuses.activeAudioProcesses) { proc in
+                                    HStack(spacing: 6) {
+                                        Circle().fill(Color.green).frame(width: 6, height: 6)
+                                        Text(proc.name)
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text("PID \(proc.pid)")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
+                                        Spacer()
+                                        if proc.isRunningOutput {
+                                            Text("OUT")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.16), in: Capsule())
+                                                .foregroundStyle(.green)
+                                        }
+                                        if proc.isRunningInput {
+                                            Text("IN")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.orange.opacity(0.16), in: Capsule())
+                                                .foregroundStyle(.orange)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    .frame(minWidth: 280, maxWidth: 380)
+                    .frame(minWidth: 300, maxWidth: 420)
+                }
+
+                // Connected CoreAudio Devices Table
+                if !store.mediaBuses.audioDevices.isEmpty {
+                    SectionCard(
+                        title: "Connected Audio Hardware Devices",
+                        subtitle: "All CoreAudio output & input endpoints (Built-in, USB DAC, DisplayPort, Bluetooth, AirPlay)",
+                        icon: "hifispeaker.2.fill",
+                        accent: .teal
+                    ) {
+                        VStack(spacing: 4) {
+                            HStack {
+                                Text("Device").frame(maxWidth: .infinity, alignment: .leading)
+                                Text("Transport").frame(width: 82, alignment: .leading)
+                                Text("Status").frame(width: 72, alignment: .center)
+                                Text("Sample Rate").frame(width: 82, alignment: .trailing)
+                                Text("Format").frame(width: 88, alignment: .trailing)
+                                Text("Buffer").frame(width: 76, alignment: .trailing)
+                                Text("Latency").frame(width: 74, alignment: .trailing)
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            Divider()
+
+                            ForEach(store.mediaBuses.audioDevices) { dev in
+                                HStack {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(dev.isRunning ? Color.green : Color.gray.opacity(0.35))
+                                            .frame(width: 7, height: 7)
+                                        Text(dev.name)
+                                            .fontWeight(dev.isRunning || dev.isDefaultOutput ? .semibold : .regular)
+                                            .lineLimit(1)
+                                        if dev.isDefaultOutput {
+                                            Text("DEFAULT")
+                                                .font(.system(size: 8, weight: .bold))
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Color.blue.opacity(0.15), in: Capsule())
+                                                .foregroundStyle(.blue)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Text(dev.transport)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 82, alignment: .leading)
+
+                                    Text(dev.isRunning ? "PLAYING" : "Idle")
+                                        .font(.system(size: 10, weight: dev.isRunning ? .bold : .regular))
+                                        .foregroundStyle(dev.isRunning ? .green : .secondary)
+                                        .frame(width: 72, alignment: .center)
+
+                                    Text(dev.nominalSampleRateHz > 0 ? String(format: "%.1f kHz", dev.nominalSampleRateHz / 1000.0) : "—")
+                                        .frame(width: 82, alignment: .trailing)
+
+                                    Text(dev.channels > 0 ? "\(dev.channels)ch \(dev.bitsPerChannel)b" : "—")
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 88, alignment: .trailing)
+
+                                    Text(dev.bufferFrames > 0 ? "\(dev.bufferFrames) fr" : "—")
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 76, alignment: .trailing)
+
+                                    Text(dev.totalLatencyMs > 0 ? String(format: "%.1f ms", dev.totalLatencyMs) : "—")
+                                        .foregroundStyle(dev.isRunning ? .teal : .secondary)
+                                        .frame(width: 74, alignment: .trailing)
+                                }
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .padding(.vertical, 3)
+                            }
+                        }
+                    }
                 }
             }
             .padding(16)
         }
+    }
+
+    private var audioKPISubtitle: String {
+        if let dev = store.mediaBuses.primaryAudioDevice {
+            if let app = store.mediaBuses.activeAudioProcesses.first {
+                return "\(app.name) → \(dev.name) (\(dev.transport))"
+            }
+            return "\(dev.name) (\(dev.transport)) • \(String(format: "%.1f ms", dev.totalLatencyMs))"
+        }
+        return store.mediaBuses.hasAudioStats ? "IOAudio2 DMA telemetry" : "No audio devices"
     }
 }

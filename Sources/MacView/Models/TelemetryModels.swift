@@ -677,6 +677,35 @@ struct ThermalsAndFansMetrics: Codable {
 
 // MARK: - Media Engines, Display, Buses & Audio
 
+struct AudioDeviceMetric: Identifiable, Codable {
+    var id: UInt32 { deviceID }
+    let deviceID: UInt32
+    let name: String
+    let transport: String
+    let isDefaultOutput: Bool
+    let isDefaultInput: Bool
+    let isRunning: Bool
+    let hasOutput: Bool
+    let hasInput: Bool
+    let nominalSampleRateHz: Double
+    let actualSampleRateHz: Double
+    let channels: Int
+    let bitsPerChannel: Int
+    let bufferFrames: Int
+    let latencyFrames: Int
+    let safetyOffsetFrames: Int
+    let totalLatencyMs: Double
+    let pcmBitrateBps: Double
+}
+
+struct AudioProcessMetric: Identifiable, Codable {
+    var id: Int32 { pid }
+    let pid: Int32
+    let name: String
+    let isRunningOutput: Bool
+    let isRunningInput: Bool
+}
+
 struct MediaBusAudioMetrics: Codable {
     var hasMediaStats: Bool = false
     var avdDecodeBytesPerSec: Double = 0
@@ -702,6 +731,24 @@ struct MediaBusAudioMetrics: Codable {
     var audioInputDMAMargin: Double = 0
     var audioOutputDMAMargin: Double = 0
     var audioXRunsDelta: UInt64 = 0
+    var audioDevices: [AudioDeviceMetric] = []
+    var activeAudioProcesses: [AudioProcessMetric] = []
+
+    var primaryAudioDevice: AudioDeviceMetric? {
+        if let activeOut = audioDevices.first(where: { $0.isRunning && $0.hasOutput }) { return activeOut }
+        if let defOut = audioDevices.first(where: { $0.isDefaultOutput }) { return defOut }
+        if let activeAny = audioDevices.first(where: { $0.isRunning }) { return activeAny }
+        return audioDevices.first
+    }
+
+    var isAudioPlaying: Bool {
+        audioDevices.contains(where: { $0.isRunning }) || !activeAudioProcesses.isEmpty
+    }
+
+    var effectiveAudioSampleRateHz: Double {
+        if let dev = primaryAudioDevice, dev.nominalSampleRateHz > 0 { return dev.nominalSampleRateHz }
+        return audioSampleRateHz
+    }
 
     var totalMediaBytesPerSec: Double {
         avdDecodeBytesPerSec + aveEncodeBytesPerSec + proResBytesPerSec + msrScalerBytesPerSec + scodecBytesPerSec + jpegBytesPerSec

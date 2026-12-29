@@ -117,5 +117,9 @@ final class MacViewBridgeTests: XCTestCase {
         XCTAssertTrue(k2.valid)
         XCTAssertGreaterThan(k2.context_switches, 0)
         print("Kernel csw=\(k2.context_switches) mach=\(k2.mach_syscalls) unix=\(k2.unix_syscalls) faults=\(k2.page_faults) runnable=\(k2.runnable_threads)")
+
+        var audio = mv_coreaudio_snapshot_t()
+        _ = mv_sample_coreaudio(&audio)
+        print("CoreAudio valid=\(audio.valid) devices=\(audio.device_count) activeProcs=\(audio.active_proc_count)")
     }
 }

@@ -63,6 +63,8 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
     private var cachedNetProcs: [NetProcessMetric] = []
     private var cachedSockets: [SocketMetric] = []
     private var cachedWiFi = WiFiStatusMetric()
+    private var cachedAudioDevices: [AudioDeviceMetric] = []
+    private var cachedAudioProcs: [AudioProcessMetric] = []
     private var cachedNVMeSmart: [NVMeSmartMetric] = []
     private var cachedThermals = ThermalsAndFansMetrics()
     private var cachedKernel = KernelMetrics()
@@ -321,6 +323,61 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                 ))
             }
             cachedSockets = sockList
+
+            var caSnap = mv_coreaudio_snapshot_t()
+            if mv_sample_coreaudio(&caSnap) && caSnap.valid {
+                var devList: [AudioDeviceMetric] = []
+                let dc = min(Int(caSnap.device_count), Int(MV_MAX_AUDIO_DEVICES))
+                withUnsafePointer(to: &caSnap.devices) { ptr in
+                    ptr.withMemoryRebound(to: mv_audio_device_t.self, capacity: Int(MV_MAX_AUDIO_DEVICES)) { arr in
+                        for i in 0..<dc {
+                            let d = arr[i]
+                            devList.append(AudioDeviceMetric(
+                                deviceID: d.device_id,
+                                name: Self.cStr(d.name),
+                                transport: Self.cStr(d.transport),
+                                isDefaultOutput: d.is_default_output,
+                                isDefaultInput: d.is_default_input,
+                                isRunning: d.is_running,
+                                hasOutput: d.has_output,
+                                hasInput: d.has_input,
+                                nominalSampleRateHz: d.nominal_sample_rate_hz,
+                                actualSampleRateHz: d.actual_sample_rate_hz,
+                                channels: Int(d.channels),
+                                bitsPerChannel: Int(d.bits_per_channel),
+                                bufferFrames: Int(d.buffer_frames),
+                                latencyFrames: Int(d.latency_frames),
+                                safetyOffsetFrames: Int(d.safety_offset_frames),
+                                totalLatencyMs: d.total_latency_ms,
+                                pcmBitrateBps: d.pcm_bitrate_bps
+                            ))
+                        }
+                    }
+                }
+                // Sort active devices first, then default output, then by name
+                cachedAudioDevices = devList.sorted { a, b in
+                    if a.isRunning != b.isRunning { return a.isRunning }
+                    if a.isDefaultOutput != b.isDefaultOutput { return a.isDefaultOutput }
+                    return a.name < b.name
+                }
+
+                var apList: [AudioProcessMetric] = []
+                let pc = min(Int(caSnap.active_proc_count), Int(MV_MAX_AUDIO_PROCS))
+                withUnsafePointer(to: &caSnap.active_procs) { ptr in
+                    ptr.withMemoryRebound(to: mv_audio_proc_t.self, capacity: Int(MV_MAX_AUDIO_PROCS)) { arr in
+                        for i in 0..<pc {
+                            let p = arr[i]
+                            apList.append(AudioProcessMetric(
+                                pid: p.pid,
+                                name: Self.cStr(p.name),
+                                isRunningOutput: p.is_running_output,
+                                isRunningInput: p.is_running_input
+                            ))
+                        }
+                    }
+                }
+                cachedAudioProcs = apList
+            }
         }
 
         // Very slow (~5s): NVMe SSD SMART health & wear
@@ -919,11 +976,16 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             newMedia.nvmeFabricBytesPerSec = iorSnap.bus_nvme_ans_bps
             newMedia.pciePortsWatts = iorSnap.pcie_ports_watts
 
-            newMedia.hasAudioStats = iorSnap.has_audio_stats
+            newMedia.hasAudioStats = iorSnap.has_audio_stats || !cachedAudioDevices.isEmpty
             newMedia.audioSampleRateHz = iorSnap.audio_sample_rate_hz
             newMedia.audioInputDMAMargin = iorSnap.audio_input_dma_margin
             newMedia.audioOutputDMAMargin = iorSnap.audio_output_dma_margin
             newMedia.audioXRunsDelta = iorSnap.audio_xruns_delta
+        }
+        newMedia.audioDevices = cachedAudioDevices
+        newMedia.activeAudioProcesses = cachedAudioProcs
+        if !cachedAudioDevices.isEmpty {
+            newMedia.hasAudioStats = true
         }
 
         // Build Kernel & Hardware IRQs Metrics

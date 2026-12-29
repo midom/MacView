@@ -26,6 +26,8 @@ extern "C" {
 #define MV_MAX_NET_PROCS 128
 #define MV_MAX_IRQS 64
 #define MV_MAX_CPU_STALL_CLUSTERS 8
+#define MV_MAX_AUDIO_DEVICES 16
+#define MV_MAX_AUDIO_PROCS 32
 
 // ---------------------------------------------------------------------------
 // 1. System Topology & Hardware Info
@@ -696,6 +698,47 @@ typedef struct {
 } mv_kernel_activity_t;
 
 bool mv_sample_kernel_activity(mv_kernel_activity_t *out_kern);
+
+// ---------------------------------------------------------------------------
+// 14. Live CoreAudio Devices & Active Audio Processes (zero-root)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t device_id;
+    char name[96];
+    char transport[24];
+    bool is_default_output;
+    bool is_default_input;
+    bool is_running;
+    bool has_output;
+    bool has_input;
+    double nominal_sample_rate_hz;
+    double actual_sample_rate_hz;
+    uint32_t channels;
+    uint32_t bits_per_channel;
+    uint32_t buffer_frames;
+    uint32_t latency_frames;
+    uint32_t safety_offset_frames;
+    double total_latency_ms;
+    double pcm_bitrate_bps;
+} mv_audio_device_t;
+
+typedef struct {
+    int32_t pid;
+    char name[64];
+    bool is_running_output;
+    bool is_running_input;
+} mv_audio_proc_t;
+
+typedef struct {
+    bool valid;
+    uint32_t device_count;
+    mv_audio_device_t devices[MV_MAX_AUDIO_DEVICES];
+    uint32_t active_proc_count;
+    mv_audio_proc_t active_procs[MV_MAX_AUDIO_PROCS];
+} mv_coreaudio_snapshot_t;
+
+bool mv_sample_coreaudio(mv_coreaudio_snapshot_t *out_snap);
 
 #ifdef __cplusplus
 }
