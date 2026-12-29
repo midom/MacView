@@ -4,6 +4,10 @@ import Charts
 struct NetworkView: View {
     @ObservedObject var store: TelemetryStore
     @State private var showAllInterfaces = false
+    @State private var socketFilter = "All"
+    @State private var socketSearch = ""
+
+    private let socketFilters = ["All", "TCP", "UDP", "LISTEN", "ESTABLISHED"]
 
     var body: some View {
         ScrollView {
@@ -55,6 +59,33 @@ struct NetworkView: View {
                         maxPoints: store.maxHistory,
                         height: 165
                     )
+                }
+
+                // Wi-Fi PHY Radio Telemetry (CoreWLAN)
+                if !store.network.wifi.interfaceName.isEmpty {
+                    SectionCard(
+                        title: "Wi-Fi PHY Radio (\(store.network.wifi.interfaceName))",
+                        subtitle: store.network.wifi.connected
+                            ? "Live CoreWLAN radio link quality, signal-to-noise ratio & PHY rate"
+                            : "Wi-Fi interface present (disconnected)",
+                        icon: "wifi",
+                        accent: store.network.wifi.connected ? .cyan : .gray
+                    ) {
+                        if store.network.wifi.connected {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 8) {
+                                wifiTile("Network / SSID", store.network.wifi.ssid.isEmpty ? "(Hidden / Redacted)" : store.network.wifi.ssid, color: .primary)
+                                wifiTile("PHY Link Rate", String(format: "%.0f Mbps", store.network.wifi.txRateMbps), color: .cyan)
+                                wifiTile("RSSI / Noise", "\(store.network.wifi.rssiDBm) / \(store.network.wifi.noiseDBm) dBm", color: store.network.wifi.rssiDBm > -65 ? .green : .orange)
+                                wifiTile("SNR", "\(store.network.wifi.snrDB) dB", color: store.network.wifi.snrDB >= 25 ? .green : .orange)
+                                wifiTile("Channel / Band", "Ch \(store.network.wifi.channel) • \(store.network.wifi.band)", color: .blue)
+                                wifiTile("Channel Width", "\(store.network.wifi.channelWidthMHz) MHz", color: .indigo)
+                            }
+                        } else {
+                            Text("Wi-Fi radio is currently not associated with an access point.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 // Kernel Protocol Stack Counters
@@ -149,9 +180,169 @@ struct NetworkView: View {
                         }
                     }
                 }
+                // Per-Process Network Traffic (NetworkStatistics)
+                SectionCard(
+                    title: "Per-Process Network Traffic",
+                    subtitle: "Live RX/TX bytes per second from macOS NetworkStatistics.framework (zero-root)",
+                    icon: "arrow.up.arrow.down.circle.fill",
+                    accent: .orange
+                ) {
+                    if store.network.topProcesses.isEmpty {
+                        Text("Monitoring per-process network sockets… active traffic will appear here.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                    } else {
+                        VStack(spacing: 4) {
+                            HStack {
+                                Text("Process").frame(maxWidth: .infinity, alignment: .leading)
+                                Text("PID").frame(width: 60, alignment: .trailing)
+                                Text("RX /s").frame(width: 88, alignment: .trailing)
+                                Text("TX /s").frame(width: 88, alignment: .trailing)
+                                Text("Total RX").frame(width: 88, alignment: .trailing)
+                                Text("Total TX").frame(width: 88, alignment: .trailing)
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            Divider()
+
+                            ForEach(store.network.topProcesses.prefix(15)) { p in
+                                HStack {
+                                    Text(p.name).fontWeight(.medium).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                    Text("\(p.pid)").foregroundStyle(.secondary).frame(width: 60, alignment: .trailing)
+                                    Text(Formatters.rateBytes(p.rxBytesPerSec)).foregroundStyle(p.rxBytesPerSec > 0 ? .orange : .secondary).frame(width: 88, alignment: .trailing)
+                                    Text(Formatters.rateBytes(p.txBytesPerSec)).foregroundStyle(p.txBytesPerSec > 0 ? .yellow : .secondary).frame(width: 88, alignment: .trailing)
+                                    Text(Formatters.bytes(p.totalRxBytes)).foregroundStyle(.secondary).frame(width: 88, alignment: .trailing)
+                                    Text(Formatters.bytes(p.totalTxBytes)).foregroundStyle(.secondary).frame(width: 88, alignment: .trailing)
+                                }
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
+
+                // Active Network Sockets (PROC_PIDFDSOCKETINFO)
+                SectionCard(
+                    title: "Active Network Sockets",
+                    subtitle: "\(filteredSockets.count) of \(store.network.sockets.count) open TCP/UDP sockets across accessible processes",
+                    icon: "point.topleft.down.to.point.bottomright.curvepath.fill",
+                    accent: .blue
+                ) {
+                    HStack(spacing: 8) {
+                        Picker("Filter", selection: $socketFilter) {
+                            ForEach(socketFilters, id: \.self) { f in
+                                Text(f).tag(f)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 310)
+
+                        HStack(spacing: 5) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.system(size: 11))
+                            TextField("Search process, IP, port…", text: $socketSearch)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                        .frame(width: 170)
+                    }
+                } content: {
+                    if filteredSockets.isEmpty {
+                        Text("No matching TCP/UDP sockets found.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                    } else {
+                        VStack(spacing: 4) {
+                            HStack {
+                                Text("Process").frame(width: 130, alignment: .leading)
+                                Text("PID").frame(width: 52, alignment: .trailing)
+                                Text("Proto").frame(width: 48, alignment: .center)
+                                Text("State").frame(width: 92, alignment: .leading)
+                                Text("Local Endpoint").frame(maxWidth: .infinity, alignment: .leading)
+                                Text("Remote Endpoint").frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            Divider()
+
+                            ForEach(filteredSockets.prefix(40)) { s in
+                                HStack {
+                                    Text(s.processName).fontWeight(.medium).lineLimit(1).frame(width: 130, alignment: .leading)
+                                    Text("\(s.pid)").foregroundStyle(.secondary).frame(width: 52, alignment: .trailing)
+                                    Text(s.proto)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(s.proto.hasPrefix("TCP") ? .blue : .teal)
+                                        .frame(width: 48, alignment: .center)
+                                    Text(s.state)
+                                        .foregroundStyle(s.state == "LISTEN" ? .green : (s.state == "ESTABLISHED" ? .orange : .secondary))
+                                        .lineLimit(1)
+                                        .frame(width: 92, alignment: .leading)
+                                    Text("\(s.localAddr):\(s.localPort)")
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Text(s.remotePort > 0 ? "\(s.remoteAddr):\(s.remotePort)" : "—")
+                                        .foregroundStyle(s.remotePort > 0 ? .primary : .tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
             }
             .padding(16)
         }
+    }
+
+    private func wifiTile(_ label: String, _ value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(color)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var filteredSockets: [SocketMetric] {
+        var list = store.network.sockets
+        switch socketFilter {
+        case "TCP": list = list.filter { $0.proto.hasPrefix("TCP") }
+        case "UDP": list = list.filter { $0.proto.hasPrefix("UDP") }
+        case "LISTEN": list = list.filter { $0.state == "LISTEN" }
+        case "ESTABLISHED": list = list.filter { $0.state == "ESTABLISHED" }
+        default: break
+        }
+        if !socketSearch.isEmpty {
+            let q = socketSearch.lowercased()
+            list = list.filter {
+                $0.processName.lowercased().contains(q) ||
+                $0.localAddr.lowercased().contains(q) ||
+                $0.remoteAddr.lowercased().contains(q) ||
+                String($0.localPort).contains(q) ||
+                String($0.remotePort).contains(q) ||
+                String($0.pid).contains(q)
+            }
+        }
+        return list
     }
 
     private var displayedInterfaces: [NetworkInterfaceMetrics] {

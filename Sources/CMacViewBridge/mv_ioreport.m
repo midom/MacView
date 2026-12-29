@@ -466,6 +466,8 @@ mv_ioreport_ctx_t *mv_ioreport_create(void) {
         "AMC Stats",
         "DCS",
         "DRAM",
+        "Interrupt Statistics (by index)",
+        "Speaker",
         NULL
     };
 
@@ -621,6 +623,20 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
     __block double ane_ni_up_ws = 0.0;
     __block double ane_ce_ws = 0.0;
 
+    // Media, Display & Bus order-independent BW accumulators (sum(avgGBs * events) / refDiv)
+    __block double media_avd_ws = 0.0, media_ave_ws = 0.0, media_prores_ws = 0.0;
+    __block double media_msr_ws = 0.0, media_scodec_ws = 0.0, media_jpeg_ws = 0.0;
+    __block double disp_int_ws = 0.0, disp_ext_ws = 0.0;
+    __block double bus_atc0_ws = 0.0, bus_atc1_ws = 0.0, bus_atc2_ws = 0.0, bus_atc3_ws = 0.0;
+    __block double bus_pcie_ws = 0.0, bus_ans_ws = 0.0;
+    __block double em_pcie_w = 0.0;
+
+    // Hardware IRQ aggregator (subgroup -> index into out->irqs)
+    NSMutableDictionary<NSString *, NSNumber *> *irqIndexMap = [NSMutableDictionary dictionary];
+    static mach_timebase_info_data_t irqTb = {0, 0};
+    if (irqTb.denom == 0) mach_timebase_info(&irqTb);
+    double matuToUs = ((double)irqTb.numer / (double)irqTb.denom) * 1e-3;
+
     // GPU engine submission & throttler counters
     __block int64_t gpu_cdm_sum = 0, gpu_gtp_sum = 0, gpu_frg_sum = 0, gpu_tot_sub = 0;
     __block int64_t gpu_cs_dpe = 0, gpu_thr_tot = 0;
@@ -665,6 +681,9 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
                     em_ane_w += watts;
                 } else if (str_contains_ci(name, "DRAM") || str_contains_ci(name, "DCS")) {
                     em_dram_w += watts;
+                } else if (str_contains_ci(name, "PCIe") || str_contains_ci(name, "apcie")) {
+                    em_pcie_w += watts;
+                    out->has_bus_stats = true;
                 }
             }
             return 0;
@@ -705,6 +724,16 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
                 else if (strcmp(name, "ANE L0 WR") == 0) { ane_af_l0_wr_ws = ws; out->has_ane_hw_stats = true; }
                 else if (strcmp(name, "ANE L1 RD") == 0) { ane_af_l1_rd_ws = ws; out->has_ane_hw_stats = true; }
                 else if (strcmp(name, "ANE L1 WR") == 0) { ane_af_l1_wr_ws = ws; out->has_ane_hw_stats = true; }
+                // Media, Display & NVMe Fabric Bandwidth
+                else if (strcmp(name, "AVD RD+WR") == 0)     { media_avd_ws += ws; out->has_media_stats = true; }
+                else if (strcmp(name, "PRORES RD+WR") == 0)  { media_prores_ws += ws; out->has_media_stats = true; }
+                else if (strcmp(name, "MSR0 RD+WR") == 0 || strcmp(name, "MSR1 RD+WR") == 0) { media_msr_ws += ws; out->has_media_stats = true; }
+                else if (strcmp(name, "SCODEC RD+WR") == 0)  { media_scodec_ws += ws; out->has_media_stats = true; }
+                else if (strcmp(name, "DISPINT RD+WR") == 0) { disp_int_ws += ws; out->has_media_stats = true; }
+                else if (strncmp(name, "DISPEXT", 7) == 0 && strstr(name, "RD+WR") != NULL && strstr(name, "RT ") == NULL) {
+                    disp_ext_ws += ws; out->has_media_stats = true;
+                }
+                else if (strcmp(name, "ANS RD+WR") == 0)     { bus_ans_ws += ws; out->has_bus_stats = true; }
             }
             return 0;
         }
@@ -797,13 +826,56 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
                 }
                 return 0;
             }
-            if (strcmp(subgroup, "SOC-NI Util BW") == 0 && str_contains_ci(name, "ANE") && fmt == 2) {
-                double avgGBs = 0.0;
+            if (strcmp(subgroup, "SOC-NI Util BW") == 0 && fmt == 2) {
+                double avgGBs = 0.0, floorFrac = 1.0, aboveFloor = 0.0;
                 int64_t events = 0;
-                if (eval_pmp_histogram(ctx, ch, "GB/s", &avgGBs, &events, NULL, NULL) && events > 0) {
+                if (eval_pmp_histogram(ctx, ch, "GB/s", &avgGBs, &events, &floorFrac, &aboveFloor) && events > 0) {
                     if (events > pmp_ref_events) pmp_ref_events = events;
-                    ane_ni_up_ws += avgGBs * (double)events;
-                    out->has_ane_hw_stats = true;
+                    // SOC-NI bucket 0 is a coarse 0..2 GB/s floor that includes 0 B/s awake keepalive
+                    // (e.g. idle Thunderbolt ATC ports). Only count real >2 GB/s bursts + proportional floor
+                    // when traffic actually exceeds the 2 GB/s bucket, avoiding phantom 1-2 GB/s idle readings.
+                    double effGBs = (aboveFloor > 0.0) ? (aboveFloor + 0.5 * floorFrac) : 0.0;
+                    double ws = effGBs * (double)events;
+                    if (str_contains_ci(name, "ANE")) {
+                        ane_ni_up_ws += ws; out->has_ane_hw_stats = true;
+                    } else if (strstr(name, "AVE") != NULL) {
+                        media_ave_ws += ws; out->has_media_stats = true;
+                    } else if (strstr(name, "JPEG") != NULL) {
+                        media_jpeg_ws += ws; out->has_media_stats = true;
+                    } else if (strstr(name, "ATC0") != NULL) {
+                        bus_atc0_ws += ws; out->has_bus_stats = true;
+                    } else if (strstr(name, "ATC1") != NULL) {
+                        bus_atc1_ws += ws; out->has_bus_stats = true;
+                    } else if (strstr(name, "ATC2") != NULL) {
+                        bus_atc2_ws += ws; out->has_bus_stats = true;
+                    } else if (strstr(name, "ATC3") != NULL) {
+                        bus_atc3_ws += ws; out->has_bus_stats = true;
+                    } else if (strstr(name, "PCIE") != NULL) {
+                        bus_pcie_ws += ws; out->has_bus_stats = true;
+                    }
+                }
+                return 0;
+            }
+            // Rootless CPU Cluster Stall Histograms (MACC0, MACC1, PACC -> M$ Stall, DRAM Stall, Core Block Slot)
+            if ((strncmp(subgroup, "MACC", 4) == 0 || strncmp(subgroup, "PACC", 4) == 0 ||
+                 strncmp(subgroup, "EACC", 4) == 0) && fmt == 2) {
+                double avgPct = 0.0;
+                int64_t events = 0;
+                if (eval_pmp_distribution(ctx, ch, "%", &avgPct, NULL, &events) && events > 0) {
+                    if (events > pmp_ref_events) pmp_ref_events = events;
+                    int idx = -1;
+                    for (uint32_t k = 0; k < out->cpu_stall_cluster_count; k++) {
+                        if (strcmp(out->cpu_stall_clusters[k].name, subgroup) == 0) { idx = (int)k; break; }
+                    }
+                    if (idx < 0 && out->cpu_stall_cluster_count < MV_MAX_CPU_STALL_CLUSTERS) {
+                        idx = (int)out->cpu_stall_cluster_count++;
+                        strncpy(out->cpu_stall_clusters[idx].name, subgroup, sizeof(out->cpu_stall_clusters[idx].name) - 1);
+                    }
+                    if (idx >= 0) {
+                        if (strcmp(name, "M$ Stall") == 0) out->cpu_stall_clusters[idx].mcache_stall_pct = avgPct;
+                        else if (strcmp(name, "DRAM Stall") == 0) out->cpu_stall_clusters[idx].dram_stall_pct = avgPct;
+                        else if (strcmp(name, "Core Block Slot") == 0) out->cpu_stall_clusters[idx].core_block_slot_pct = avgPct;
+                    }
                 }
                 return 0;
             }
@@ -1060,6 +1132,49 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
             return 0;
         }
 
+        // --- 7. Hardware Interrupt Statistics (by index) ---
+        if (strcmp(group, "Interrupt Statistics (by index)") == 0 && fmt == 1 && subgroup[0] != '\0') {
+            int64_t val = ctx->getSimpleInt(ch, 0);
+            if (val > 0) {
+                NSString *key = [NSString stringWithUTF8String:subgroup];
+                NSNumber *num = irqIndexMap[key];
+                int idx = -1;
+                if (num) {
+                    idx = num.intValue;
+                } else if (out->irq_count < MV_MAX_IRQS) {
+                    idx = (int)out->irq_count++;
+                    strncpy(out->irqs[idx].name, subgroup, sizeof(out->irqs[idx].name) - 1);
+                    irqIndexMap[key] = @(idx);
+                }
+                if (idx >= 0) {
+                    if (strstr(name, "First Level Interrupt Handler Count") != NULL) {
+                        out->irqs[idx].first_level_rate += (double)val / dt;
+                    } else if (strstr(name, "Second Level Interrupt Handler Count") != NULL) {
+                        out->irqs[idx].second_level_rate += (double)val / dt;
+                    } else if (strstr(name, "Handler Time") != NULL || strstr(name, "Handler CPU Time") != NULL) {
+                        out->irqs[idx].handler_cpu_us_per_sec += ((double)val * matuToUs) / dt;
+                    }
+                }
+            }
+            return 0;
+        }
+
+        // --- 8. Real-Time Audio / Speaker DMA Margins ---
+        if (strcmp(group, "Speaker") == 0 && fmt == 1) {
+            int64_t val = ctx->getSimpleInt(ch, 0);
+            out->has_audio_stats = true;
+            if (strcmp(subgroup, "Approximate samplerate") == 0 && val > 0) {
+                out->audio_sample_rate_hz = (double)val;
+            } else if (strcmp(subgroup, "Input DMA Margin") == 0 && val > 0) {
+                out->audio_input_dma_margin = (double)val;
+            } else if (strcmp(subgroup, "Output DMA Margin") == 0 && val > 0) {
+                out->audio_output_dma_margin = (double)val;
+            } else if (strstr(subgroup, "Negative") != NULL && val > 0) {
+                out->audio_xruns_delta += (uint64_t)val;
+            }
+            return 0;
+        }
+
         return 0;
     });
 
@@ -1067,6 +1182,23 @@ bool mv_ioreport_sample(mv_ioreport_ctx_t *ctx, mv_ioreport_sample_t *out) {
 
     // Normalize order-independent PMP0 weighted sums by pmp_ref_events
     double refDiv = (pmp_ref_events > 0) ? (double)pmp_ref_events : 1.0;
+
+    // Finalize Media, Display & Bus bandwidths (bytes/sec)
+    out->media_avd_bps    = (media_avd_ws / refDiv) * 1e9;
+    out->media_ave_bps    = (media_ave_ws / refDiv) * 1e9;
+    out->media_prores_bps = (media_prores_ws / refDiv) * 1e9;
+    out->media_msr_bps    = (media_msr_ws / refDiv) * 1e9;
+    out->media_scodec_bps = (media_scodec_ws / refDiv) * 1e9;
+    out->media_jpeg_bps   = (media_jpeg_ws / refDiv) * 1e9;
+    out->display_int_bps  = (disp_int_ws / refDiv) * 1e9;
+    out->display_ext_bps  = (disp_ext_ws / refDiv) * 1e9;
+    out->bus_tb_atc0_bps  = (bus_atc0_ws / refDiv) * 1e9;
+    out->bus_tb_atc1_bps  = (bus_atc1_ws / refDiv) * 1e9;
+    out->bus_tb_atc2_bps  = (bus_atc2_ws / refDiv) * 1e9;
+    out->bus_tb_atc3_bps  = (bus_atc3_ws / refDiv) * 1e9;
+    out->bus_pcie_bps     = (bus_pcie_ws / refDiv) * 1e9;
+    out->bus_nvme_ans_bps = (bus_ans_ws / refDiv) * 1e9;
+    out->pcie_ports_watts = em_pcie_w;
 
     // Normalize bw_channels stored temporarily as weighted sums
     uint32_t kept = 0;

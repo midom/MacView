@@ -35,6 +35,9 @@ private struct SampleFrame: Sendable {
     let network: NetworkMetrics
     let gpu: GPUMetrics
     let ane: ANEMetrics
+    let thermals: ThermalsAndFansMetrics
+    let mediaBuses: MediaBusAudioMetrics
+    let kernel: KernelMetrics
     let power: PowerThermalMetrics
     let pmu: HardwarePMUMetrics
     let processes: [ProcessEntry]
@@ -44,6 +47,7 @@ private struct SampleFrame: Sendable {
 /// Non-main-actor background sampler accessed exclusively on its dedicated serial queue.
 private final class BackgroundTelemetrySampler: @unchecked Sendable {
     private var ioreportCtx: OpaquePointer?
+    private var nstatCtx: OpaquePointer?
     private var aneInfo = mv_ane_info_t()
     private var prevCPU: mv_cpu_snapshot_t?
     private var prevMem: mv_memory_snapshot_t?
@@ -52,15 +56,26 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
     private var prevNetProto: mv_net_protocol_t?
     private var prevProcs: [Int32: PrevProcState] = [:]
     private var prevGPUProcs: [Int32: UInt64] = [:]
+    private var prevNetProcs: [Int32: (rx: UInt64, tx: UInt64)] = [:]
+    private var prevKernel: mv_kernel_activity_t?
     private var cachedGPUProcs: [GPUProcessMetric] = []
     private var cachedGPUProcMap: [Int32: (pct: Double, totalSec: Double)] = [:]
+    private var cachedNetProcs: [NetProcessMetric] = []
+    private var cachedSockets: [SocketMetric] = []
+    private var cachedWiFi = WiFiStatusMetric()
+    private var cachedNVMeSmart: [NVMeSmartMetric] = []
+    private var cachedThermals = ThermalsAndFansMetrics()
+    private var cachedKernel = KernelMetrics()
     private var cachedProcEntries: [ProcessEntry] = []
     private var cachedTotalThreads: Int = 0
+    private var cachedTotalOpenFDs: Int = 0
     private var cachedUserIPC: Double = 0
     private var cachedUserGIPS: Double = 0
     private var cachedUserSampledCount: Int = 0
     private var cachedVolumes: [VolumeMetrics] = []
     private var lastProcSampleTime: CFAbsoluteTime = 0
+    private var lastSlowSampleTime: CFAbsoluteTime = 0
+    private var lastSmartSampleTime: CFAbsoluteTime = 0
     private var prevSampleTime: CFAbsoluteTime = 0
     private let coreLevelNames: [String]
     private let cacheLineBytes: Double
@@ -71,12 +86,16 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
         self.cacheLineBytes = Double(cacheLineBytes > 0 ? cacheLineBytes : 128)
         self.pmuClient = pmuClient
         self.ioreportCtx = mv_ioreport_create()
+        self.nstatCtx = mv_nstat_create()
         _ = mv_get_ane_info(&self.aneInfo)
     }
 
     deinit {
         if let ctx = ioreportCtx {
             mv_ioreport_destroy(ctx)
+        }
+        if let nctx = nstatCtx {
+            mv_nstat_destroy(nctx)
         }
     }
 
@@ -163,7 +182,174 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                 return $0.totalGPUTimeSeconds > $1.totalGPUTimeSeconds
             }
 
+            // Per-process network traffic via NetworkStatistics.framework
+            if let nctx = nstatCtx {
+                var rawNP = [mv_net_proc_t](repeating: mv_net_proc_t(), count: Int(MV_MAX_NET_PROCS))
+                let npCnt = Int(mv_nstat_sample(nctx, &rawNP, UInt32(MV_MAX_NET_PROCS)))
+                var nextNP: [Int32: (rx: UInt64, tx: UInt64)] = [:]
+                var npList: [NetProcessMetric] = []
+                for i in 0..<npCnt {
+                    let np = rawNP[i]
+                    var rxRate = 0.0, txRate = 0.0
+                    if let prev = prevNetProcs[np.pid] {
+                        rxRate = Self.rate(np.rx_bytes, prev.rx, procDt)
+                        txRate = Self.rate(np.tx_bytes, prev.tx, procDt)
+                    }
+                    nextNP[np.pid] = (np.rx_bytes, np.tx_bytes)
+                    npList.append(NetProcessMetric(
+                        pid: np.pid,
+                        name: Self.cStr(np.name),
+                        rxBytesPerSec: rxRate,
+                        txBytesPerSec: txRate,
+                        totalRxBytes: np.rx_bytes,
+                        totalTxBytes: np.tx_bytes
+                    ))
+                }
+                prevNetProcs = nextNP
+                cachedNetProcs = npList.sorted {
+                    let a = $0.rxBytesPerSec + $0.txBytesPerSec
+                    let b = $1.rxBytesPerSec + $1.txBytesPerSec
+                    if abs(a - b) > 100 { return a > b }
+                    return ($0.totalRxBytes + $0.totalTxBytes) > ($1.totalRxBytes + $1.totalTxBytes)
+                }
+            }
+
+            // Kernel scheduler counters (context switches, Mach/BSD syscalls, faults)
+            var kernSnap = mv_kernel_activity_t()
+            if mv_sample_kernel_activity(&kernSnap) && kernSnap.valid {
+                var km = KernelMetrics()
+                km.valid = true
+                km.runnableThreads = Int(kernSnap.runnable_threads)
+                if let prevK = prevKernel {
+                    km.contextSwitchesPerSec = Self.rate(kernSnap.context_switches, prevK.context_switches, procDt)
+                    km.machSyscallsPerSec = Self.rate(kernSnap.mach_syscalls, prevK.mach_syscalls, procDt)
+                    km.unixSyscallsPerSec = Self.rate(kernSnap.unix_syscalls, prevK.unix_syscalls, procDt)
+                    km.pageFaultsPerSec = Self.rate(kernSnap.page_faults, prevK.page_faults, procDt)
+                }
+                prevKernel = kernSnap
+                cachedKernel = km
+            }
+
             lastProcSampleTime = now
+        }
+
+        // Slow (~1 Hz) sensors: SMC Thermals/Fans/Rails, Wi-Fi PHY, Active Sockets
+        let shouldSampleSlow = (lastSlowSampleTime == 0) || ((now - lastSlowSampleTime) >= 0.95)
+        if shouldSampleSlow {
+            lastSlowSampleTime = now
+
+            var smc = mv_smc_telemetry_t()
+            if mv_sample_smc_telemetry(&smc) {
+                var th = ThermalsAndFansMetrics()
+                th.valid = smc.valid
+                th.cpuMaxTempC = smc.cpu_max_temp_c
+                th.gpuMaxTempC = smc.gpu_max_temp_c
+                th.nandMaxTempC = smc.nand_max_temp_c
+                th.boardAvgTempC = smc.board_avg_temp_c
+                th.cpuSpeedLimitPercent = Int(smc.cpu_speed_limit_pct)
+                th.cpuSchedulerLimitPercent = Int(smc.cpu_scheduler_limit_pct)
+
+                var fanList: [FanMetric] = []
+                let fc = min(Int(smc.fan_count), Int(MV_MAX_FANS))
+                withUnsafePointer(to: &smc.fans) { ptr in
+                    ptr.withMemoryRebound(to: mv_fan_info_t.self, capacity: Int(MV_MAX_FANS)) { arr in
+                        for i in 0..<fc {
+                            let f = arr[i]
+                            fanList.append(FanMetric(index: Int(f.index), currentRPM: f.current_rpm, targetRPM: f.target_rpm, minRPM: f.min_rpm, maxRPM: f.max_rpm))
+                        }
+                    }
+                }
+                th.fans = fanList
+
+                var tempList: [TempSensorMetric] = []
+                let tc = min(Int(smc.temp_count), Int(MV_MAX_TEMP_SENSORS))
+                withUnsafePointer(to: &smc.temps) { ptr in
+                    ptr.withMemoryRebound(to: mv_temp_sensor_t.self, capacity: Int(MV_MAX_TEMP_SENSORS)) { arr in
+                        for i in 0..<tc {
+                            let t = arr[i]
+                            tempList.append(TempSensorMetric(key: Self.cStr(t.key), label: Self.cStr(t.label), category: Self.cStr(t.category), celsius: t.celsius))
+                        }
+                    }
+                }
+                th.temps = tempList.sorted { $0.celsius > $1.celsius }
+
+                var railList: [PowerRailMetric] = []
+                let rc = min(Int(smc.rail_count), Int(MV_MAX_POWER_RAILS))
+                withUnsafePointer(to: &smc.rails) { ptr in
+                    ptr.withMemoryRebound(to: mv_power_rail_t.self, capacity: Int(MV_MAX_POWER_RAILS)) { arr in
+                        for i in 0..<rc {
+                            let r = arr[i]
+                            railList.append(PowerRailMetric(key: Self.cStr(r.key), label: Self.cStr(r.label), watts: r.watts))
+                        }
+                    }
+                }
+                th.rails = railList
+                cachedThermals = th
+            }
+
+            var wf = mv_wifi_status_t()
+            if mv_sample_wifi(&wf) {
+                cachedWiFi = WiFiStatusMetric(
+                    connected: wf.connected,
+                    interfaceName: Self.cStr(wf.interface_name),
+                    ssid: Self.cStr(wf.ssid),
+                    rssiDBm: Int(wf.rssi_dbm),
+                    noiseDBm: Int(wf.noise_dbm),
+                    snrDB: Int(wf.snr_db),
+                    txRateMbps: wf.tx_rate_mbps,
+                    channel: Int(wf.channel),
+                    band: Self.cStr(wf.band),
+                    channelWidthMHz: Int(wf.channel_width_mhz)
+                )
+            }
+
+            var rawSocks = [mv_socket_info_t](repeating: mv_socket_info_t(), count: Int(MV_MAX_SOCKETS))
+            let sCnt = Int(mv_sample_sockets(&rawSocks, UInt32(MV_MAX_SOCKETS)))
+            var sockList: [SocketMetric] = []
+            sockList.reserveCapacity(sCnt)
+            for i in 0..<sCnt {
+                let s = rawSocks[i]
+                sockList.append(SocketMetric(
+                    pid: s.pid,
+                    processName: Self.cStr(s.process_name),
+                    proto: Self.cStr(s.proto),
+                    state: Self.cStr(s.state),
+                    localAddr: Self.cStr(s.local_addr),
+                    localPort: s.local_port,
+                    remoteAddr: Self.cStr(s.remote_addr),
+                    remotePort: s.remote_port
+                ))
+            }
+            cachedSockets = sockList
+        }
+
+        // Very slow (~5s): NVMe SSD SMART health & wear
+        if lastSmartSampleTime == 0 || (now - lastSmartSampleTime) >= 5.0 {
+            lastSmartSampleTime = now
+            var rawSmart = [mv_nvme_smart_t](repeating: mv_nvme_smart_t(), count: Int(MV_MAX_NVME_SMART))
+            let nSmart = Int(mv_sample_nvme_smart(&rawSmart, UInt32(MV_MAX_NVME_SMART)))
+            var smList: [NVMeSmartMetric] = []
+            for i in 0..<nSmart {
+                let s = rawSmart[i]
+                if !s.valid { continue }
+                smList.append(NVMeSmartMetric(
+                    deviceName: Self.cStr(s.device_name),
+                    temperatureC: s.temperature_c,
+                    availableSparePercent: Int(s.available_spare_pct),
+                    availableSpareThresholdPercent: Int(s.available_spare_threshold_pct),
+                    percentageUsed: Int(s.percentage_used),
+                    bytesReadLifetime: s.bytes_read_lifetime,
+                    bytesWrittenLifetime: s.bytes_written_lifetime,
+                    hostReadCommands: s.host_read_commands,
+                    hostWriteCommands: s.host_write_commands,
+                    powerCycles: s.power_cycles,
+                    powerOnHours: s.power_on_hours,
+                    unsafeShutdowns: s.unsafe_shutdowns,
+                    mediaErrors: s.media_errors,
+                    criticalWarning: s.critical_warning
+                ))
+            }
+            cachedNVMeSmart = smList
         }
 
         var newCPU = CPUMetrics()
@@ -245,6 +431,26 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             newCPU.clusters = clusters
         }
 
+        // Attach rootless PMP0 CPU Cluster Memory/DRAM Stalls
+        if hasIOR && iorSnap.cpu_stall_cluster_count > 0 {
+            var stalls: [CPUClusterStallMetric] = []
+            let sc = min(Int(iorSnap.cpu_stall_cluster_count), Int(MV_MAX_CPU_STALL_CLUSTERS))
+            withUnsafePointer(to: &iorSnap.cpu_stall_clusters) { ptr in
+                ptr.withMemoryRebound(to: mv_cpu_stall_cluster_t.self, capacity: Int(MV_MAX_CPU_STALL_CLUSTERS)) { arr in
+                    for i in 0..<sc {
+                        let raw = arr[i]
+                        stalls.append(CPUClusterStallMetric(
+                            name: Self.cStr(raw.name),
+                            mcacheStallPercent: raw.mcache_stall_pct,
+                            dramStallPercent: raw.dram_stall_pct,
+                            coreBlockSlotPercent: raw.core_block_slot_pct
+                        ))
+                    }
+                }
+            }
+            newCPU.rootlessStalls = stalls
+        }
+
         // Build Process list & aggregate user-process hardware IPC (or reuse cached between heavy ticks)
         var procEntries: [ProcessEntry] = cachedProcEntries
         if shouldSampleHeavy {
@@ -252,6 +458,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             procEntries.reserveCapacity(procCount)
             var nextPrevProcs: [Int32: PrevProcState] = [:]
             var totalThreads = 0
+            var totalOpenFDs = 0
             var aggProcInstrDelta: Double = 0
             var aggProcCyclesDelta: Double = 0
             var sampledIPCProcs = 0
@@ -259,6 +466,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             for i in 0..<procCount {
                 let p = rawProcs[i]
                 totalThreads += Int(p.thread_count)
+                totalOpenFDs += max(0, Int(p.open_fd_count))
                 let cpuNs = p.user_time_ns + p.system_time_ns
 
                 var cpuPct = 0.0
@@ -306,6 +514,8 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                 )
 
                 let gpuStats = cachedGPUProcMap[p.pid]
+                let gPct = gpuStats?.pct ?? 0.0
+                let energyImpact = cpuPct + (0.04 * wakeRate) + (0.35 * gPct)
                 procEntries.append(ProcessEntry(
                     pid: p.pid,
                     ppid: p.ppid,
@@ -315,7 +525,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                     path: Self.cStr(p.path),
                     threads: Int(p.thread_count),
                     cpuPercent: cpuPct,
-                    gpuPercent: gpuStats?.pct ?? 0.0,
+                    gpuPercent: gPct,
                     gpuTimeSeconds: gpuStats?.totalSec ?? 0.0,
                     memoryFootprintBytes: p.phys_footprint_bytes,
                     rssBytes: p.rss_bytes,
@@ -331,6 +541,8 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                     totalInstructions: p.instructions,
                     totalCycles: p.cycles,
                     idleWakeupsPerSec: wakeRate,
+                    openFDCount: max(0, Int(p.open_fd_count)),
+                    energyImpact: energyImpact,
                     pageins: p.pageins,
                     rusageValid: p.rusage_valid
                 ))
@@ -338,6 +550,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             prevProcs = nextPrevProcs
             cachedProcEntries = procEntries
             cachedTotalThreads = totalThreads
+            cachedTotalOpenFDs = totalOpenFDs
             cachedUserSampledCount = sampledIPCProcs
             if aggProcCyclesDelta > 0 {
                 cachedUserIPC = aggProcInstrDelta / aggProcCyclesDelta
@@ -509,6 +722,7 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             cachedVolumes = vols
         }
         newDisk.volumes = cachedVolumes
+        newDisk.nvmeSmart = cachedNVMeSmart
 
         // Build Network Metrics
         var newNet = NetworkMetrics()
@@ -573,6 +787,9 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             newNet.txPacketsPerSec = totTxPps
             newNet.totalRxBytes = totRxBytes
             newNet.totalTxBytes = totTxBytes
+            newNet.wifi = cachedWiFi
+            newNet.topProcesses = cachedNetProcs
+            newNet.sockets = cachedSockets
 
             if netSnap.protocols.valid {
                 var pm = NetworkProtocolMetrics()
@@ -678,6 +895,63 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             newANE.throttleClkPercent = iorSnap.ane_throttle_clk_pct
             newANE.throttleSWPercent = iorSnap.ane_throttle_sw_pct
             newANE.powerThrottleRate = iorSnap.ane_power_throttle_rate
+        }
+
+        // Build Media, Buses & Audio Metrics
+        var newMedia = MediaBusAudioMetrics()
+        if hasIOR {
+            newMedia.hasMediaStats = iorSnap.has_media_stats
+            newMedia.avdDecodeBytesPerSec = iorSnap.media_avd_bps
+            newMedia.aveEncodeBytesPerSec = iorSnap.media_ave_bps
+            newMedia.proResBytesPerSec = iorSnap.media_prores_bps
+            newMedia.msrScalerBytesPerSec = iorSnap.media_msr_bps
+            newMedia.scodecBytesPerSec = iorSnap.media_scodec_bps
+            newMedia.jpegBytesPerSec = iorSnap.media_jpeg_bps
+            newMedia.displayInternalBytesPerSec = iorSnap.display_int_bps
+            newMedia.displayExternalBytesPerSec = iorSnap.display_ext_bps
+
+            newMedia.hasBusStats = iorSnap.has_bus_stats
+            newMedia.tbATC0BytesPerSec = iorSnap.bus_tb_atc0_bps
+            newMedia.tbATC1BytesPerSec = iorSnap.bus_tb_atc1_bps
+            newMedia.tbATC2BytesPerSec = iorSnap.bus_tb_atc2_bps
+            newMedia.tbATC3BytesPerSec = iorSnap.bus_tb_atc3_bps
+            newMedia.pcieBytesPerSec = iorSnap.bus_pcie_bps
+            newMedia.nvmeFabricBytesPerSec = iorSnap.bus_nvme_ans_bps
+            newMedia.pciePortsWatts = iorSnap.pcie_ports_watts
+
+            newMedia.hasAudioStats = iorSnap.has_audio_stats
+            newMedia.audioSampleRateHz = iorSnap.audio_sample_rate_hz
+            newMedia.audioInputDMAMargin = iorSnap.audio_input_dma_margin
+            newMedia.audioOutputDMAMargin = iorSnap.audio_output_dma_margin
+            newMedia.audioXRunsDelta = iorSnap.audio_xruns_delta
+        }
+
+        // Build Kernel & Hardware IRQs Metrics
+        var newKernel = cachedKernel
+        newKernel.totalOpenFDs = cachedTotalOpenFDs
+        if hasIOR && iorSnap.irq_count > 0 {
+            var irqList: [HardwareIRQMetric] = []
+            let ic = min(Int(iorSnap.irq_count), Int(MV_MAX_IRQS))
+            var totIRQ = 0.0
+            withUnsafePointer(to: &iorSnap.irqs) { ptr in
+                ptr.withMemoryRebound(to: mv_irq_stat_t.self, capacity: Int(MV_MAX_IRQS)) { arr in
+                    for i in 0..<ic {
+                        let raw = arr[i]
+                        let m = HardwareIRQMetric(
+                            name: Self.cStr(raw.name),
+                            firstLevelPerSec: raw.first_level_rate,
+                            secondLevelPerSec: raw.second_level_rate,
+                            handlerCpuUsPerSec: raw.handler_cpu_us_per_sec
+                        )
+                        totIRQ += m.totalPerSec
+                        if m.totalPerSec > 0.1 {
+                            irqList.append(m)
+                        }
+                    }
+                }
+            }
+            newKernel.irqs = irqList.sorted { $0.totalPerSec > $1.totalPerSec }
+            newKernel.totalIRQPerSec = totIRQ
         }
 
         var newPower = PowerThermalMetrics()
@@ -805,6 +1079,27 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
                 }
             }
 
+            newPMU.hasSmeGroup = pw.hasSmeGroup
+            if pw.hasSmeGroup {
+                let smedt = max(0.02, pw.smeDurationSec > 0 ? pw.smeDurationSec : pdt)
+                let smeCyc = Double(pw.smeCycles > 0 ? pw.smeCycles : pw.cycles)
+                let smeInst = Double(pw.smeInstructions > 0 ? pw.smeInstructions : pw.instructions)
+                newPMU.smeAluPerSec = Double(pw.smeAluInst) / smedt
+                newPMU.smeLdPerSec = Double(pw.smeLdInst) / smedt
+                newPMU.smeStPerSec = Double(pw.smeStInst) / smedt
+                newPMU.smeIntUopsPerSec = Double(pw.smeIntUops) / smedt
+                newPMU.smeSmEnablesPerSec = Double(pw.smeSmEnables) / smedt
+                newPMU.smeLdBlockedPerSec = Double(pw.smeLdBlocked) / smedt
+                newPMU.smeXpgPerSec = Double(pw.smeXpgUops) / smedt
+                if smeCyc > 0 {
+                    newPMU.smeCoreWaitPercent = min(100.0, Double(pw.smeCoreWaitCycles) * 100.0 / smeCyc)
+                }
+                if smeInst > 0 {
+                    let totSme = Double(pw.smeAluInst + pw.smeLdInst + pw.smeStInst)
+                    newPMU.smeSharePercent = min(100.0, totSme * 100.0 / smeInst)
+                }
+            }
+
             newPMU.cores = pw.cores.map { c in
                 let ci = Int(c.coreIndex)
                 let lvl = ci < coreLevelNames.count ? coreLevelNames[ci] : "CPU"
@@ -861,6 +1156,14 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             packageWatts: newPower.packageWatts,
             cpuWatts: newPower.cpuWatts,
             gpuWatts: newPower.gpuWatts,
+            smcComputeWatts: newPower.smcComputeWatts,
+            smcMemVRWatts: cachedThermals.rails.first(where: { $0.key == "PMVR" })?.watts ?? 0,
+            cpuMaxTempC: cachedThermals.cpuMaxTempC,
+            gpuTempC: newGPU.tempCelsius > 0 ? newGPU.tempCelsius : cachedThermals.gpuMaxTempC,
+            totalIRQPerSec: newKernel.totalIRQPerSec,
+            contextSwitchesPerSec: newKernel.contextSwitchesPerSec,
+            mediaTotalGBs: newMedia.totalMediaBytesPerSec / 1e9,
+            displayTotalGBs: newMedia.totalDisplayBytesPerSec / 1e9,
             ipc: effectiveIPC,
             l1dHitRate: newPMU.l1dHitRatePercent,
             l1iHitRate: newPMU.l1iHitRatePercent,
@@ -875,6 +1178,9 @@ private final class BackgroundTelemetrySampler: @unchecked Sendable {
             network: newNet,
             gpu: newGPU,
             ane: newANE,
+            thermals: cachedThermals,
+            mediaBuses: newMedia,
+            kernel: newKernel,
             power: newPower,
             pmu: newPMU,
             processes: procEntries,
@@ -904,6 +1210,9 @@ final class TelemetryStore: ObservableObject {
     @Published var network = NetworkMetrics()
     @Published var gpu = GPUMetrics()
     @Published var ane = ANEMetrics()
+    @Published var thermals = ThermalsAndFansMetrics()
+    @Published var mediaBuses = MediaBusAudioMetrics()
+    @Published var kernel = KernelMetrics()
     @Published var power = PowerThermalMetrics()
     @Published var pmu = HardwarePMUMetrics()
     @Published var processes: [ProcessEntry] = []
@@ -997,6 +1306,9 @@ final class TelemetryStore: ObservableObject {
             network: network,
             gpu: gpu,
             ane: ane,
+            thermals: thermals,
+            mediaBuses: mediaBuses,
+            kernel: kernel,
             power: power,
             pmu: pmu,
             topProcesses: Array(processes.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(30))
@@ -1019,6 +1331,9 @@ final class TelemetryStore: ObservableObject {
                 self.network = frame.network
                 self.gpu = frame.gpu
                 self.ane = frame.ane
+                self.thermals = frame.thermals
+                self.mediaBuses = frame.mediaBuses
+                self.kernel = frame.kernel
                 self.power = frame.power
                 self.pmu = frame.pmu
                 self.processes = frame.processes

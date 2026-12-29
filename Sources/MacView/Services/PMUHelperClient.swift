@@ -78,6 +78,19 @@ struct PMUSampleWirePayload: Codable {
     let instSme: UInt64
     let hasPipelineGroup: Bool
 
+    let smeDurationSec: Double
+    let smeCycles: UInt64
+    let smeInstructions: UInt64
+    let smeAluInst: UInt64
+    let smeLdInst: UInt64
+    let smeStInst: UInt64
+    let smeIntUops: UInt64
+    let smeSmEnables: UInt64
+    let smeCoreWaitCycles: UInt64
+    let smeLdBlocked: UInt64
+    let smeXpgUops: UInt64
+    let hasSmeGroup: Bool
+
     let cores: [PMUCoreWirePayload]
 }
 
@@ -476,6 +489,18 @@ final class PMUHelperClient {
             instSimd: s.inst_simd,
             instSme: s.inst_sme,
             hasPipelineGroup: s.has_pipeline_group,
+            smeDurationSec: s.sme_duration_sec,
+            smeCycles: s.sme_cycles,
+            smeInstructions: s.sme_instructions,
+            smeAluInst: s.sme_alu_inst,
+            smeLdInst: s.sme_ld_inst,
+            smeStInst: s.sme_st_inst,
+            smeIntUops: s.sme_int_uops,
+            smeSmEnables: s.sme_sm_enables,
+            smeCoreWaitCycles: s.sme_core_wait_cycles,
+            smeLdBlocked: s.sme_ld_blocked,
+            smeXpgUops: s.sme_xpg_uops,
+            hasSmeGroup: s.has_sme_group,
             cores: coreList
         )
     }

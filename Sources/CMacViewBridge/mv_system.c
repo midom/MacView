@@ -641,7 +641,7 @@ uint32_t mv_sample_processes(mv_process_info_t *out_procs, uint32_t max_count) {
             }
         }
 
-        // Task info (threads, RSS, virtual, CPU time)
+        // Task info (threads, RSS, virtual, CPU time, pageins)
         struct proc_taskinfo ti;
         if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) {
             p->thread_count  = ti.pti_threadnum;
@@ -652,18 +652,25 @@ uint32_t mv_sample_processes(mv_process_info_t *out_procs, uint32_t max_count) {
             p->pageins       = (uint64_t)ti.pti_pageins;
         }
 
+        // Open file descriptor count (fast size-only query!)
+        int fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+        if (fdBytes > 0) {
+            p->open_fd_count = fdBytes / (int)sizeof(struct proc_fdinfo);
+        }
+
         // rusage_info_v6: Hardware retired instructions & cycles, phys_footprint, disk I/O, wakeups!
         struct rusage_info_v6 ru;
         if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&ru) == 0) {
-            p->rusage_valid         = true;
-            p->phys_footprint_bytes = ru.ri_phys_footprint;
-            p->wired_bytes          = ru.ri_wired_size;
-            p->disk_read_bytes      = ru.ri_diskio_bytesread;
-            p->disk_write_bytes     = ru.ri_diskio_byteswritten;
-            p->instructions         = ru.ri_instructions;
-            p->cycles               = ru.ri_cycles;
-            p->idle_wakeups         = ru.ri_pkg_idle_wkups;
-            p->interrupt_wakeups    = ru.ri_interrupt_wkups;
+            p->rusage_valid          = true;
+            p->phys_footprint_bytes  = ru.ri_phys_footprint;
+            p->wired_bytes           = ru.ri_wired_size;
+            p->disk_read_bytes       = ru.ri_diskio_bytesread;
+            p->disk_write_bytes      = ru.ri_diskio_byteswritten;
+            p->instructions          = ru.ri_instructions;
+            p->cycles                = ru.ri_cycles;
+            p->idle_wakeups          = ru.ri_pkg_idle_wkups;
+            p->interrupt_wakeups     = ru.ri_interrupt_wkups;
+            p->billed_system_time_ns = (uint64_t)((double)ru.ri_billed_system_time * ns_factor);
             if (p->user_time_ns == 0 && ru.ri_user_time > 0) {
                 p->user_time_ns = (uint64_t)((double)ru.ri_user_time * ns_factor);
             }

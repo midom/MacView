@@ -123,6 +123,51 @@ struct CPUView: View {
                     }
                 }
 
+                // Rootless CPU Cluster Memory & DRAM Stalls (PMP0 — always live without root!)
+                if !store.cpu.rootlessStalls.isEmpty {
+                    SectionCard(
+                        title: "Rootless CPU Cluster Memory & DRAM Stalls (PMP0)",
+                        subtitle: "Live hardware cluster stall telemetry from Apple Silicon PMP0 — works without root or PMU helper",
+                        icon: "hourglass.bottomhalf.filled",
+                        accent: .purple
+                    ) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 10) {
+                            ForEach(store.cpu.rootlessStalls) { cluster in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text(cluster.name)
+                                            .font(.system(size: 12, weight: .bold))
+                                        Spacer()
+                                        Text("PMP0")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.purple.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(.purple)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        KeyValueRow(label: "Memory Cache (M$) Stall", value: Formatters.percent(cluster.mcacheStallPercent))
+                                        GaugeBar(fraction: cluster.mcacheStallPercent / 100.0, color: .purple, height: 5)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        KeyValueRow(label: "DRAM Stall", value: Formatters.percent(cluster.dramStallPercent))
+                                        GaugeBar(fraction: cluster.dramStallPercent / 100.0, color: .orange, height: 5)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        KeyValueRow(label: "Core Block Slot", value: Formatters.percent(cluster.coreBlockSlotPercent))
+                                        GaugeBar(fraction: cluster.coreBlockSlotPercent / 100.0, color: .red, height: 5)
+                                    }
+                                }
+                                .padding(10)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+
                 // Per-Core Utilization Grid grouped by Performance Level
                 SectionCard(
                     title: "Per-Core Live Utilization",

@@ -8,22 +8,28 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     case hardware = "Hardware & Caches"
     case gpuAne = "GPU & Neural Engine"
     case memory = "Memory & Bandwidth"
+    case thermals = "Thermals, Fans & Power"
+    case mediaBuses = "Media, Buses & Audio"
     case disk = "Disk & Storage"
     case network = "Network"
+    case kernel = "Kernel & IRQs"
     case processes = "Processes"
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .overview:  return "gauge.with.dots.needle.67percent"
-        case .cpu:       return "cpu"
-        case .hardware:  return "memorychip"
-        case .gpuAne:    return "sparkles.rectangle.stack"
-        case .memory:    return "square.stack.3d.up"
-        case .disk:      return "internaldrive"
-        case .network:   return "network"
-        case .processes: return "list.bullet.rectangle.portrait"
+        case .overview:   return "gauge.with.dots.needle.67percent"
+        case .cpu:        return "cpu"
+        case .hardware:   return "memorychip"
+        case .gpuAne:     return "sparkles.rectangle.stack"
+        case .memory:     return "square.stack.3d.up"
+        case .thermals:   return "thermometer.medium"
+        case .mediaBuses: return "film.stack"
+        case .disk:       return "internaldrive"
+        case .network:    return "network"
+        case .kernel:     return "bolt.horizontal.circle"
+        case .processes:  return "list.bullet.rectangle.portrait"
         }
     }
 }
@@ -33,24 +39,27 @@ enum PMUMode: Int32, CaseIterable, Identifiable {
     case cache = 0
     case sources = 1
     case pipeline = 2
+    case sme = 4
 
     var id: Int32 { rawValue }
 
     var title: String {
         switch self {
-        case .allMux:   return "All (Multiplexed)"
-        case .cache:    return "Cache Hierarchy"
-        case .sources:  return "Load Data Sources"
-        case .pipeline: return "Pipeline & Stalls"
+        case .allMux:   return "All (Mux)"
+        case .cache:    return "Caches"
+        case .sources:  return "Load Sources"
+        case .pipeline: return "Pipeline"
+        case .sme:      return "Matrix (SME2)"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .allMux:   return "Round-robin across Caches, Load Sources & Pipeline"
+        case .allMux:   return "Round-robin across Caches, Load Sources, Pipeline & SME2"
         case .cache:    return "Dedicated L1I, L1D, L2, Writebacks & DRAM loads"
         case .sources:  return "Where load data comes from (Store, PL2, L2, Cluster, DRAM)"
         case .pipeline: return "Frontend/Backend stalls, Branches, TLB & Instruction mix"
+        case .sme:      return "Apple Silicon SME2 matrix ALU, LD/ST, Streaming Mode & waits"
         }
     }
 }
@@ -112,6 +121,14 @@ struct CPUClusterFrequency: Identifiable, Codable {
     let activeResidencyPercent: Double
 }
 
+struct CPUClusterStallMetric: Identifiable, Codable {
+    var id: String { name }
+    let name: String
+    let mcacheStallPercent: Double
+    let dramStallPercent: Double
+    let coreBlockSlotPercent: Double
+}
+
 struct CPUMetrics: Codable {
     var totalPercent: Double = 0
     var userPercent: Double = 0
@@ -125,6 +142,7 @@ struct CPUMetrics: Codable {
     var totalThreads: Int = 0
     var cores: [CoreCPUUsage] = []
     var clusters: [CPUClusterFrequency] = []
+    var rootlessStalls: [CPUClusterStallMetric] = []
     // Non-root aggregate IPC from proc_pid_rusage across accessible processes
     var userProcessesIPC: Double = 0
     var userProcessesGIPS: Double = 0
@@ -244,6 +262,24 @@ struct VolumeMetrics: Identifiable, Codable {
     }
 }
 
+struct NVMeSmartMetric: Identifiable, Codable {
+    var id: String { deviceName }
+    let deviceName: String
+    let temperatureC: Double
+    let availableSparePercent: Int
+    let availableSpareThresholdPercent: Int
+    let percentageUsed: Int
+    let bytesReadLifetime: UInt64
+    let bytesWrittenLifetime: UInt64
+    let hostReadCommands: UInt64
+    let hostWriteCommands: UInt64
+    let powerCycles: UInt64
+    let powerOnHours: UInt64
+    let unsafeShutdowns: UInt64
+    let mediaErrors: UInt64
+    let criticalWarning: UInt8
+}
+
 struct DiskMetrics: Codable {
     var readBytesPerSec: Double = 0
     var writeBytesPerSec: Double = 0
@@ -253,6 +289,7 @@ struct DiskMetrics: Codable {
     var avgWriteLatencyMs: Double = 0
     var devices: [DiskDeviceMetrics] = []
     var volumes: [VolumeMetrics] = []
+    var nvmeSmart: [NVMeSmartMetric] = []
 }
 
 // MARK: - Network Telemetry
@@ -294,6 +331,41 @@ struct NetworkProtocolMetrics: Codable {
     var totalTcpTxPackets: UInt64 = 0
 }
 
+struct WiFiStatusMetric: Codable {
+    var connected: Bool = false
+    var interfaceName: String = ""
+    var ssid: String = ""
+    var rssiDBm: Int = 0
+    var noiseDBm: Int = 0
+    var snrDB: Int = 0
+    var txRateMbps: Double = 0
+    var channel: Int = 0
+    var band: String = ""
+    var channelWidthMHz: Int = 0
+}
+
+struct NetProcessMetric: Identifiable, Codable {
+    var id: Int32 { pid }
+    let pid: Int32
+    let name: String
+    let rxBytesPerSec: Double
+    let txBytesPerSec: Double
+    let totalRxBytes: UInt64
+    let totalTxBytes: UInt64
+}
+
+struct SocketMetric: Identifiable, Codable {
+    var id: String { "\(pid)-\(proto)-\(localAddr):\(localPort)-\(remoteAddr):\(remotePort)-\(state)" }
+    let pid: Int32
+    let processName: String
+    let proto: String
+    let state: String
+    let localAddr: String
+    let localPort: UInt16
+    let remoteAddr: String
+    let remotePort: UInt16
+}
+
 struct NetworkMetrics: Codable {
     var rxBytesPerSec: Double = 0
     var txBytesPerSec: Double = 0
@@ -303,6 +375,9 @@ struct NetworkMetrics: Codable {
     var totalTxBytes: UInt64 = 0
     var interfaces: [NetworkInterfaceMetrics] = []
     var protocols: NetworkProtocolMetrics = NetworkProtocolMetrics()
+    var wifi: WiFiStatusMetric = WiFiStatusMetric()
+    var topProcesses: [NetProcessMetric] = []
+    var sockets: [SocketMetric] = []
 }
 
 // MARK: - GPU, Neural Engine & Power Telemetry
@@ -521,7 +596,125 @@ struct HardwarePMUMetrics: Codable {
     var ldstSharePercent: Double = 0
     var simdSharePercent: Double = 0
 
+    // SME2 Matrix Engine (Group 3)
+    var hasSmeGroup: Bool = false
+    var smeAluPerSec: Double = 0
+    var smeLdPerSec: Double = 0
+    var smeStPerSec: Double = 0
+    var smeIntUopsPerSec: Double = 0
+    var smeSmEnablesPerSec: Double = 0
+    var smeCoreWaitPercent: Double = 0
+    var smeLdBlockedPerSec: Double = 0
+    var smeXpgPerSec: Double = 0
+    var smeSharePercent: Double = 0
+
     var cores: [CorePMUMetric] = []
+}
+
+// MARK: - Thermals, Fans & Full SMC Power Rails
+
+struct FanMetric: Identifiable, Codable {
+    var id: Int { index }
+    let index: Int
+    let currentRPM: Double
+    let targetRPM: Double
+    let minRPM: Double
+    let maxRPM: Double
+
+    var speedPercent: Double {
+        let range = max(1.0, maxRPM - minRPM)
+        return max(0, min(100, ((currentRPM - minRPM) / range) * 100.0))
+    }
+}
+
+struct TempSensorMetric: Identifiable, Codable {
+    var id: String { key }
+    let key: String
+    let label: String
+    let category: String
+    let celsius: Double
+}
+
+struct PowerRailMetric: Identifiable, Codable {
+    var id: String { key }
+    let key: String
+    let label: String
+    let watts: Double
+}
+
+struct ThermalsAndFansMetrics: Codable {
+    var valid: Bool = false
+    var fans: [FanMetric] = []
+    var temps: [TempSensorMetric] = []
+    var rails: [PowerRailMetric] = []
+    var cpuMaxTempC: Double = 0
+    var gpuMaxTempC: Double = 0
+    var nandMaxTempC: Double = 0
+    var boardAvgTempC: Double = 0
+    var cpuSpeedLimitPercent: Int = 100
+    var cpuSchedulerLimitPercent: Int = 100
+}
+
+// MARK: - Media Engines, Display, Buses & Audio
+
+struct MediaBusAudioMetrics: Codable {
+    var hasMediaStats: Bool = false
+    var avdDecodeBytesPerSec: Double = 0
+    var aveEncodeBytesPerSec: Double = 0
+    var proResBytesPerSec: Double = 0
+    var msrScalerBytesPerSec: Double = 0
+    var scodecBytesPerSec: Double = 0
+    var jpegBytesPerSec: Double = 0
+    var displayInternalBytesPerSec: Double = 0
+    var displayExternalBytesPerSec: Double = 0
+
+    var hasBusStats: Bool = false
+    var tbATC0BytesPerSec: Double = 0
+    var tbATC1BytesPerSec: Double = 0
+    var tbATC2BytesPerSec: Double = 0
+    var tbATC3BytesPerSec: Double = 0
+    var pcieBytesPerSec: Double = 0
+    var nvmeFabricBytesPerSec: Double = 0
+    var pciePortsWatts: Double = 0
+
+    var hasAudioStats: Bool = false
+    var audioSampleRateHz: Double = 0
+    var audioInputDMAMargin: Double = 0
+    var audioOutputDMAMargin: Double = 0
+    var audioXRunsDelta: UInt64 = 0
+
+    var totalMediaBytesPerSec: Double {
+        avdDecodeBytesPerSec + aveEncodeBytesPerSec + proResBytesPerSec + msrScalerBytesPerSec + scodecBytesPerSec + jpegBytesPerSec
+    }
+    var totalDisplayBytesPerSec: Double {
+        displayInternalBytesPerSec + displayExternalBytesPerSec
+    }
+    var totalThunderboltBytesPerSec: Double {
+        tbATC0BytesPerSec + tbATC1BytesPerSec + tbATC2BytesPerSec + tbATC3BytesPerSec
+    }
+}
+
+// MARK: - Kernel Activity & Hardware Interrupts
+
+struct HardwareIRQMetric: Identifiable, Codable {
+    var id: String { name }
+    let name: String
+    let firstLevelPerSec: Double
+    let secondLevelPerSec: Double
+    let handlerCpuUsPerSec: Double
+    var totalPerSec: Double { firstLevelPerSec + secondLevelPerSec }
+}
+
+struct KernelMetrics: Codable {
+    var valid: Bool = false
+    var contextSwitchesPerSec: Double = 0
+    var machSyscallsPerSec: Double = 0
+    var unixSyscallsPerSec: Double = 0
+    var pageFaultsPerSec: Double = 0
+    var runnableThreads: Int = 0
+    var totalOpenFDs: Int = 0
+    var totalIRQPerSec: Double = 0
+    var irqs: [HardwareIRQMetric] = []
 }
 
 // MARK: - Process Activity Monitor
@@ -552,6 +745,8 @@ struct ProcessEntry: Identifiable, Codable {
     let totalInstructions: UInt64
     let totalCycles: UInt64
     let idleWakeupsPerSec: Double
+    let openFDCount: Int
+    let energyImpact: Double
     let pageins: UInt64
     let rusageValid: Bool
 
@@ -592,6 +787,14 @@ struct HistoryPoint: Identifiable {
     let packageWatts: Double
     let cpuWatts: Double
     let gpuWatts: Double
+    let smcComputeWatts: Double
+    let smcMemVRWatts: Double
+    let cpuMaxTempC: Double
+    let gpuTempC: Double
+    let totalIRQPerSec: Double
+    let contextSwitchesPerSec: Double
+    let mediaTotalGBs: Double
+    let displayTotalGBs: Double
     let ipc: Double
     let l1dHitRate: Double
     let l1iHitRate: Double
@@ -608,6 +811,9 @@ struct ExportSnapshot: Codable {
     let network: NetworkMetrics
     let gpu: GPUMetrics
     let ane: ANEMetrics
+    let thermals: ThermalsAndFansMetrics
+    let mediaBuses: MediaBusAudioMetrics
+    let kernel: KernelMetrics
     let power: PowerThermalMetrics
     let pmu: HardwarePMUMetrics
     let topProcesses: [ProcessEntry]

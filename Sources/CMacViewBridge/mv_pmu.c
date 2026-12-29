@@ -83,6 +83,15 @@ typedef enum {
     SLOT_INST_LDST,
     SLOT_INST_SIMD,
     SLOT_INST_SME,
+    // Group 3: SME2 Matrix Engine
+    SLOT_SME_ALU,
+    SLOT_SME_LD,
+    SLOT_SME_ST,
+    SLOT_SME_INT_UOP,
+    SLOT_SME_SM_ENABLE,
+    SLOT_SME_CORE_WAIT,
+    SLOT_SME_LD_BLOCKED,
+    SLOT_SME_XPG,
     SLOT_COUNT
 } mv_slot_t;
 
@@ -131,8 +140,8 @@ struct mv_pmu_ctx {
     mv_pmu_mode_t mode;
     uint32_t core_count;
     uint32_t counters_per_cpu;
-    int active_group; // 0, 1, 2
-    pmu_group_t groups[3];
+    int active_group; // 0, 1, 2, 3
+    pmu_group_t groups[4];
 
     uint64_t *prev_raw;
     uint64_t *curr_raw;
@@ -219,7 +228,7 @@ static bool build_group(struct mv_pmu_ctx *ctx, pmu_group_t *grp, const slot_spe
 }
 
 static bool activate_group(struct mv_pmu_ctx *ctx, int group_idx, char *out_err, size_t err_len) {
-    if (group_idx < 0 || group_idx >= 3 || !ctx->groups[group_idx].ready) {
+    if (group_idx < 0 || group_idx >= 4 || !ctx->groups[group_idx].ready) {
         if (out_err) snprintf(out_err, err_len, "Requested PMU group %d is unavailable", group_idx);
         return false;
     }
@@ -375,12 +384,32 @@ mv_pmu_ctx_t *mv_pmu_create(mv_pmu_mode_t mode, char *out_err, size_t err_len) {
         { SLOT_INST_SIMD,      { "MAP_SIMD_UOP", "INST_SIMD_ALU_VEC", "INST_SIMD_ALU", NULL } },
     };
 
+    // Group 3: Apple Silicon SME / SME2 Matrix Engine (0x00fc events first, then 0x03fc)
+    const slot_spec_t g3_specs[] = {
+        { SLOT_CYCLES,         { "FIXED_CYCLES", "CORE_ACTIVE_CYCLE", NULL, NULL } },
+        { SLOT_INSTRUCTIONS,   { "FIXED_INSTRUCTIONS", "INST_ALL", NULL, NULL } },
+        { SLOT_SME_ALU,        { "INST_SME_ENGINE_ALU", NULL, NULL, NULL } },
+        { SLOT_SME_LD,         { "INST_SME_ENGINE_LD", NULL, NULL, NULL } },
+        { SLOT_SME_ST,         { "INST_SME_ENGINE_ST", NULL, NULL, NULL } },
+        { SLOT_SME_INT_UOP,    { "MAP_INT_SME_UOP", NULL, NULL, NULL } },
+        { SLOT_SME_SM_ENABLE,  { "SME_ENGINE_SM_ENABLE", NULL, NULL, NULL } },
+        { SLOT_SME_CORE_WAIT,  { "CORE_WAITING_SME_ENGINE_CYCLE", NULL, NULL, NULL } },
+        { SLOT_SME_LD_BLOCKED, { "LD_BLOCKED_BY_SME_LDST", NULL, NULL, NULL } },
+        { SLOT_SME_XPG,        { "LDST_SME_XPG_UOP", NULL, NULL, NULL } },
+    };
+
     build_group(ctx, &ctx->groups[0], g0_specs, sizeof(g0_specs) / sizeof(g0_specs[0]));
     build_group(ctx, &ctx->groups[1], g1_specs, sizeof(g1_specs) / sizeof(g1_specs[0]));
     build_group(ctx, &ctx->groups[2], g2_specs, sizeof(g2_specs) / sizeof(g2_specs[0]));
+    // Only mark Group 3 ready if at least one SME-specific event resolved (> 2 fixed events)
+    if (build_group(ctx, &ctx->groups[3], g3_specs, sizeof(g3_specs) / sizeof(g3_specs[0])) &&
+        ctx->groups[3].event_count <= 2) {
+        ctx->groups[3].ready = false;
+    }
 
     ctx->mode = mode;
-    int initial_group = (mode == MV_PMU_MODE_ALL_MUX) ? 0 : (int)mode;
+    int initial_group = (mode == MV_PMU_MODE_ALL_MUX) ? 0
+                      : (mode == MV_PMU_MODE_SME) ? 3 : (int)mode;
     if (!ctx->groups[initial_group].ready) initial_group = 0;
 
     if (!activate_group(ctx, initial_group, out_err, err_len)) {
@@ -395,7 +424,8 @@ bool mv_pmu_set_mode(mv_pmu_ctx_t *ctx, mv_pmu_mode_t mode, char *out_err, size_
     if (!ctx) return false;
     ctx->mode = mode;
     memset(&ctx->cached, 0, sizeof(ctx->cached));
-    int target = (mode == MV_PMU_MODE_ALL_MUX) ? 0 : (int)mode;
+    int target = (mode == MV_PMU_MODE_ALL_MUX) ? 0
+               : (mode == MV_PMU_MODE_SME) ? 3 : (int)mode;
     if (target != ctx->active_group) {
         return activate_group(ctx, target, out_err, err_len);
     }
@@ -406,7 +436,7 @@ void mv_pmu_destroy(mv_pmu_ctx_t *ctx) {
     if (!ctx) return;
     if (ctx->set_counting) ctx->set_counting(0);
     if (ctx->force_all_ctrs_set) ctx->force_all_ctrs_set(0);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (ctx->groups[i].cfg && ctx->cfg_free) {
             ctx->cfg_free(ctx->groups[i].cfg);
         }
@@ -478,6 +508,14 @@ static void assign_slot_agg(mv_pmu_sample_t *s, mv_slot_t slot, uint64_t delta) 
         case SLOT_INST_LDST:        s->inst_ldst += delta; break;
         case SLOT_INST_SIMD:        s->inst_simd += delta; break;
         case SLOT_INST_SME:         s->inst_sme += delta; break;
+        case SLOT_SME_ALU:          s->sme_alu_inst += delta; break;
+        case SLOT_SME_LD:           s->sme_ld_inst += delta; break;
+        case SLOT_SME_ST:           s->sme_st_inst += delta; break;
+        case SLOT_SME_INT_UOP:      s->sme_int_uops += delta; break;
+        case SLOT_SME_SM_ENABLE:    s->sme_sm_enables += delta; break;
+        case SLOT_SME_CORE_WAIT:    s->sme_core_wait_cycles += delta; break;
+        case SLOT_SME_LD_BLOCKED:   s->sme_ld_blocked += delta; break;
+        case SLOT_SME_XPG:          s->sme_xpg_uops += delta; break;
         default: break;
     }
 }
@@ -635,6 +673,11 @@ bool mv_pmu_sample(mv_pmu_ctx_t *ctx, mv_pmu_sample_t *out) {
         for (uint32_t c = 0; c < ctx->core_count; c++) {
             fresh.cores[c].pipeline_instructions = fresh.cores[c].instructions;
         }
+    } else if (ctx->active_group == 3) {
+        fresh.sme_duration_sec = dt;
+        fresh.sme_cycles = fresh.cycles;
+        fresh.sme_instructions = fresh.instructions;
+        fresh.has_sme_group = true;
     }
 
     // Update cached composite so ALL_MUX mode presents consistent per-group windows!
@@ -728,12 +771,30 @@ bool mv_pmu_sample(mv_pmu_ctx_t *ctx, mv_pmu_sample_t *out) {
             ctx->cached.cores[c].stall_frontend = fresh.cores[c].stall_frontend;
             ctx->cached.cores[c].stall_backend = fresh.cores[c].stall_backend;
         }
+    } else if (ctx->active_group == 3) {
+        ctx->cached.sme_duration_sec = dt;
+        ctx->cached.sme_cycles = fresh.cycles;
+        ctx->cached.sme_instructions = fresh.instructions;
+        ctx->cached.sme_alu_inst = fresh.sme_alu_inst;
+        ctx->cached.sme_ld_inst = fresh.sme_ld_inst;
+        ctx->cached.sme_st_inst = fresh.sme_st_inst;
+        ctx->cached.sme_int_uops = fresh.sme_int_uops;
+        ctx->cached.sme_sm_enables = fresh.sme_sm_enables;
+        ctx->cached.sme_core_wait_cycles = fresh.sme_core_wait_cycles;
+        ctx->cached.sme_ld_blocked = fresh.sme_ld_blocked;
+        ctx->cached.sme_xpg_uops = fresh.sme_xpg_uops;
+        ctx->cached.has_sme_group = true;
+        for (uint32_t c = 0; c < ctx->core_count; c++) {
+            ctx->cached.cores[c].core_index = c;
+            ctx->cached.cores[c].cycles = fresh.cores[c].cycles;
+            ctx->cached.cores[c].instructions = fresh.cores[c].instructions;
+        }
     }
 
     if (ctx->mode == MV_PMU_MODE_ALL_MUX) {
         *out = ctx->cached;
-        for (int step = 1; step <= 3; step++) {
-            int next = (ctx->active_group + step) % 3;
+        for (int step = 1; step <= 4; step++) {
+            int next = (ctx->active_group + step) % 4;
             if (ctx->groups[next].ready) {
                 char err[128] = {0};
                 activate_group(ctx, next, err, sizeof(err));

@@ -78,6 +78,19 @@ struct PMUSampleWire: Codable {
     let instSme: UInt64
     let hasPipelineGroup: Bool
 
+    let smeDurationSec: Double
+    let smeCycles: UInt64
+    let smeInstructions: UInt64
+    let smeAluInst: UInt64
+    let smeLdInst: UInt64
+    let smeStInst: UInt64
+    let smeIntUops: UInt64
+    let smeSmEnables: UInt64
+    let smeCoreWaitCycles: UInt64
+    let smeLdBlocked: UInt64
+    let smeXpgUops: UInt64
+    let hasSmeGroup: Bool
+
     let cores: [PMUCoreWire]
 }
 
@@ -172,6 +185,18 @@ func toWire(_ s: mv_pmu_sample_t) -> PMUSampleWire {
         instSimd: s.inst_simd,
         instSme: s.inst_sme,
         hasPipelineGroup: s.has_pipeline_group,
+        smeDurationSec: s.sme_duration_sec,
+        smeCycles: s.sme_cycles,
+        smeInstructions: s.sme_instructions,
+        smeAluInst: s.sme_alu_inst,
+        smeLdInst: s.sme_ld_inst,
+        smeStInst: s.sme_st_inst,
+        smeIntUops: s.sme_int_uops,
+        smeSmEnables: s.sme_sm_enables,
+        smeCoreWaitCycles: s.sme_core_wait_cycles,
+        smeLdBlocked: s.sme_ld_blocked,
+        smeXpgUops: s.sme_xpg_uops,
+        hasSmeGroup: s.has_sme_group,
         cores: coreList
     )
 }
@@ -316,7 +341,7 @@ func runSocketServer(socketPath: String, ownerUID: uid_t?, parentPID: pid_t, ini
                     cmdBuffer.removeSubrange(...nl)
                     let parts = line.split(separator: " ")
                     if parts.count == 2 && parts[0] == "MODE", let m = Int32(parts[1]) {
-                        let modeVal = mv_pmu_mode_t(rawValue: UInt32(max(0, min(3, m))))
+                        let modeVal = mv_pmu_mode_t(rawValue: UInt32(max(0, min(4, m))))
                         var e = [CChar](repeating: 0, count: 128)
                         _ = mv_pmu_set_mode(ctx, modeVal, &e, e.count)
                     } else if parts.count == 2 && parts[0] == "INTERVAL", let ms = Int(parts[1]) {

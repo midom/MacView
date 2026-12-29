@@ -6,6 +6,7 @@ enum ProcessFilter: String, CaseIterable, Identifiable {
     case mine = "My Processes"
     case active = "Active CPU"
     case gpuActive = "GPU Active"
+    case energy = "Energy"
     case highIPC = "Hardware IPC"
     case diskIO = "Disk I/O"
 
@@ -38,6 +39,8 @@ struct ProcessesView: View {
             list = list.filter { $0.cpuPercent >= 0.1 }
         case .gpuActive:
             list = list.filter { $0.gpuPercent >= 0.1 || $0.gpuTimeSeconds > 1.0 }
+        case .energy:
+            list = list.filter { $0.energyImpact >= 1.0 }
         case .highIPC:
             list = list.filter { $0.ipc > 0 }
         case .diskIO:
@@ -90,7 +93,7 @@ struct ProcessesView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 440)
+                .frame(maxWidth: 530)
 
                 Spacer()
 
@@ -188,13 +191,16 @@ struct ProcessesView: View {
                 }
                 .width(min: 72, ideal: 82)
 
-                TableColumn("Threads", value: \.threads) { p in
-                    Text("\(p.threads)")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                TableColumn("Energy", value: \.energyImpact) { p in
+                    let label = p.energyImpact >= 0.1 ? String(format: "%.1f", p.energyImpact) : "—"
+                    let color: Color = p.energyImpact >= 50 ? .red : (p.energyImpact >= 10 ? .orange : .secondary)
+                    let weight: Font.Weight = p.energyImpact >= 10 ? .semibold : .regular
+                    Text(label)
+                        .font(.system(size: 11, weight: weight))
+                        .foregroundColor(color)
                         .monospacedDigit()
                 }
-                .width(min: 54, ideal: 60)
+                .width(min: 54, ideal: 62)
             }
 
             // Selected Process Inspector Footer
@@ -245,16 +251,16 @@ struct ProcessesView: View {
                 .tint(.red)
             }
 
-            HStack(spacing: 18) {
+            HStack(spacing: 16) {
                 inspectorStat("Footprint", Formatters.bytes(p.memoryFootprintBytes))
                 inspectorStat("RSS", Formatters.bytes(p.rssBytes))
-                inspectorStat("Virtual", Formatters.bytes(p.virtualBytes))
-                inspectorStat("Wired", Formatters.bytes(p.wiredBytes))
+                inspectorStat("Threads", "\(p.threads)")
+                inspectorStat("Open FDs", p.openFDCount > 0 ? "\(p.openFDCount)" : "—")
+                inspectorStat("Energy Impact", String(format: "%.1f", p.energyImpact))
+                inspectorStat("Wakeups/s", p.idleWakeupsPerSec > 0 ? String(format: "%.0f", p.idleWakeupsPerSec) : "—")
                 inspectorStat("Live IPC", p.ipc > 0 ? String(format: "%.2f", p.ipc) : "—")
-                inspectorStat("Instr/s", p.instructionsPerSec > 0 ? Formatters.countRate(p.instructionsPerSec) : "—")
                 inspectorStat("GPU Time", p.gpuTimeSeconds > 0 ? String(format: "%.1fs", p.gpuTimeSeconds) : "—")
                 inspectorStat("Total Disk R/W", "\(Formatters.bytes(p.totalDiskReadBytes)) / \(Formatters.bytes(p.totalDiskWriteBytes))")
-                inspectorStat("Pageins", "\(p.pageins)")
             }
         }
         .padding(.horizontal, 16)

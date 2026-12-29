@@ -91,4 +91,31 @@ final class MacViewBridgeTests: XCTestCase {
         _ = mv_get_ane_info(&ane)
         print("GPU valid=\(gpu.valid) cores=\(gpu.core_count) gpuProcs=\(gProcCount) ANE available=\(ane.available)")
     }
+
+    func testNewV12TelemetryBridgeAPIs() {
+        var smc = mv_smc_telemetry_t()
+        _ = mv_sample_smc_telemetry(&smc)
+        print("SMC valid=\(smc.valid) fans=\(smc.fan_count) temps=\(smc.temp_count) rails=\(smc.rail_count) cpuLimit=\(smc.cpu_speed_limit_pct)%")
+
+        var smarts = [mv_nvme_smart_t](repeating: mv_nvme_smart_t(), count: Int(MV_MAX_NVME_SMART))
+        let nSmart = mv_sample_nvme_smart(&smarts, UInt32(MV_MAX_NVME_SMART))
+        print("NVMe SMART count=\(nSmart)")
+
+        var wifi = mv_wifi_status_t()
+        _ = mv_sample_wifi(&wifi)
+        print("Wi-Fi connected=\(wifi.connected) iface=\(cStr(wifi.interface_name)) rssi=\(wifi.rssi_dbm)")
+
+        var socks = [mv_socket_info_t](repeating: mv_socket_info_t(), count: Int(MV_MAX_SOCKETS))
+        let nSocks = mv_sample_sockets(&socks, UInt32(MV_MAX_SOCKETS))
+        print("Active sockets sampled=\(nSocks)")
+
+        var k1 = mv_kernel_activity_t()
+        var k2 = mv_kernel_activity_t()
+        XCTAssertTrue(mv_sample_kernel_activity(&k1))
+        usleep(50_000)
+        XCTAssertTrue(mv_sample_kernel_activity(&k2))
+        XCTAssertTrue(k2.valid)
+        XCTAssertGreaterThan(k2.context_switches, 0)
+        print("Kernel csw=\(k2.context_switches) mach=\(k2.mach_syscalls) unix=\(k2.unix_syscalls) faults=\(k2.page_faults) runnable=\(k2.runnable_threads)")
+    }
 }

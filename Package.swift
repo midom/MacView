@@ -23,6 +23,7 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("Foundation"),
                 .linkedFramework("Metal"),
+                .linkedFramework("CoreWLAN"),
             ]
         ),
         .executableTarget(

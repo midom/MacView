@@ -108,6 +108,48 @@ struct DiskView: View {
                     }
                 }
 
+                // NVMe SSD SMART Health & Wear
+                if !store.disk.nvmeSmart.isEmpty {
+                    SectionCard(
+                        title: "NVMe SSD SMART Health & Wear",
+                        subtitle: "Live hardware diagnostics from IONVMeBlockStorageDevice (zero-root)",
+                        icon: "heart.text.square.fill",
+                        accent: .green
+                    ) {
+                        VStack(spacing: 12) {
+                            ForEach(store.disk.nvmeSmart) { smart in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack {
+                                        Text(smart.deviceName)
+                                            .font(.system(size: 13, weight: .bold))
+                                        Spacer()
+                                        let healthOK = smart.criticalWarning == 0 && smart.mediaErrors == 0 && smart.percentageUsed < 90
+                                        Text(healthOK ? "HEALTHY" : "CHECK SMART")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background((healthOK ? Color.green : Color.red).opacity(0.15), in: Capsule())
+                                            .foregroundStyle(healthOK ? .green : .red)
+                                    }
+
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 8) {
+                                        smartTile("Temperature", String(format: "%.0f °C", smart.temperatureC), color: smart.temperatureC > 65 ? .orange : .green)
+                                        smartTile("Wear Used", "\(smart.percentageUsed)%", color: smart.percentageUsed > 80 ? .orange : .blue)
+                                        smartTile("Available Spare", "\(smart.availableSparePercent)% (min \(smart.availableSpareThresholdPercent)%)", color: smart.availableSparePercent <= smart.availableSpareThresholdPercent ? .red : .green)
+                                        smartTile("Lifetime Data Read", Formatters.bytes(smart.bytesReadLifetime), color: .teal)
+                                        smartTile("Lifetime Data Written", Formatters.bytes(smart.bytesWrittenLifetime), color: .indigo)
+                                        smartTile("Power-On Hours", "\(smart.powerOnHours) hrs (\(smart.powerCycles) cycles)", color: .secondary)
+                                        smartTile("Unsafe Shutdowns", "\(smart.unsafeShutdowns)", color: smart.unsafeShutdowns > 0 ? .orange : .secondary)
+                                        smartTile("Media Errors", "\(smart.mediaErrors)", color: smart.mediaErrors > 0 ? .red : .green)
+                                    }
+                                }
+                                .padding(10)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+
                 // Mounted Volumes
                 SectionCard(title: "Mounted Volumes", subtitle: "Capacity and filesystem usage", icon: "internaldrive.fill", accent: .indigo) {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 10) {
@@ -178,6 +220,23 @@ struct DiskView: View {
             }
             .padding(16)
         }
+    }
+
+    private func smartTile(_ label: String, _ value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(color)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
     }
 
     private var primaryVolumeSubtitle: String {

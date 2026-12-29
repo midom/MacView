@@ -20,6 +20,10 @@ struct HardwareCountersView: View {
         store.pmu.isActive && (store.pmuMode == .allMux || store.pmuMode == .pipeline)
     }
 
+    private var smeGroupEnabled: Bool {
+        store.pmu.isActive && (store.pmuMode == .allMux || store.pmuMode == .sme)
+    }
+
     private var isSingleProfileMode: Bool {
         store.pmu.isActive && store.pmuMode != .allMux
     }
@@ -43,7 +47,7 @@ struct HardwareCountersView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(maxWidth: 560)
+                        .frame(maxWidth: 660)
 
                         Spacer()
 
@@ -339,6 +343,72 @@ struct HardwareCountersView: View {
                                 Divider()
                                 KeyValueRow(label: "Load/Store Uop Share", value: store.pmu.hasPipelineGroup ? Formatters.percent(store.pmu.ldstSharePercent) : "—")
                                 KeyValueRow(label: "SIMD / Vector Uop Share", value: store.pmu.hasPipelineGroup ? Formatters.percent(store.pmu.simdSharePercent) : "—")
+                            }
+                        }
+                    }
+                }
+
+                // Apple Silicon Matrix Engine (SME2 — Group 3)
+                SectionCard(
+                    title: "Apple Silicon Matrix Engine (SME2)",
+                    subtitle: "Dedicated kpc hardware counters for SME2 ALU, matrix loads/stores, Streaming Mode & core waits",
+                    icon: "square.grid.3x3.topleft.filled",
+                    accent: smeGroupEnabled ? .pink : .gray
+                ) {
+                    sectionStatusPill(enabled: smeGroupEnabled, requiredMode: .sme)
+                } content: {
+                    if !smeGroupEnabled && store.pmu.isActive {
+                        disabledPlaceholder(
+                            title: "SME2 Matrix Engine counters disabled in \(store.pmuMode.title) mode",
+                            targetMode: .sme,
+                            height: 155
+                        )
+                    } else {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 10) {
+                            VStack(spacing: 8) {
+                                KeyValueRow(
+                                    label: "SME Matrix ALU Ops",
+                                    value: store.pmu.hasSmeGroup ? Formatters.countRate(store.pmu.smeAluPerSec) : "—",
+                                    valueColor: store.pmu.smeAluPerSec > 100 ? .pink : .primary
+                                )
+                                KeyValueRow(
+                                    label: "SME Matrix Loads",
+                                    value: store.pmu.hasSmeGroup ? Formatters.countRate(store.pmu.smeLdPerSec) : "—"
+                                )
+                                KeyValueRow(
+                                    label: "SME Matrix Stores",
+                                    value: store.pmu.hasSmeGroup ? Formatters.countRate(store.pmu.smeStPerSec) : "—"
+                                )
+                                KeyValueRow(
+                                    label: "Mapped Int SME Uops",
+                                    value: store.pmu.hasSmeGroup ? Formatters.countRate(store.pmu.smeIntUopsPerSec) : "—"
+                                )
+                                KeyValueRow(
+                                    label: "SME Instruction Share",
+                                    value: store.pmu.hasSmeGroup ? Formatters.percent(store.pmu.smeSharePercent, decimals: 2) : "—"
+                                )
+                            }
+
+                            VStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    KeyValueRow(
+                                        label: "Core Waiting on SME Engine",
+                                        value: store.pmu.hasSmeGroup ? Formatters.percent(store.pmu.smeCoreWaitPercent, decimals: 2) : "—"
+                                    )
+                                    GaugeBar(fraction: store.pmu.hasSmeGroup ? store.pmu.smeCoreWaitPercent / 100.0 : 0, color: .pink)
+                                }
+                                KeyValueRow(
+                                    label: "Streaming Mode (SM) Enables",
+                                    value: store.pmu.hasSmeGroup ? Formatters.countRate(store.pmu.smeSmEnablesPerSec) : "—"
+                                )
+                                KeyValueRow(
+                                    label: "Loads Blocked by SME LD/ST",
+                                    value: store.pmu.hasSmeGroup ? Formatters.countRate(store.pmu.smeLdBlockedPerSec) : "—"
+                                )
+                                KeyValueRow(
+                                    label: "SME Cross-Page (XPG) Uops",
+                                    value: store.pmu.hasSmeGroup ? Formatters.countRate(store.pmu.smeXpgPerSec) : "—"
+                                )
                             }
                         }
                     }

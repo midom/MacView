@@ -69,10 +69,16 @@ struct ContentView: View {
                     GPUAndANEView(store: store)
                 case .memory:
                     MemoryView(store: store)
+                case .thermals:
+                    ThermalsPowerView(store: store)
+                case .mediaBuses:
+                    MediaBusesAudioView(store: store)
                 case .disk:
                     DiskView(store: store)
                 case .network:
                     NetworkView(store: store)
+                case .kernel:
+                    KernelIRQsView(store: store)
                 case .processes:
                     ProcessesView(store: store)
                 }
@@ -158,6 +164,16 @@ struct ContentView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+        case .thermals:
+            Text(store.thermals.cpuMaxTempC > 0 ? String(format: "%.0f°", store.thermals.cpuMaxTempC) : "—")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(store.thermals.cpuMaxTempC >= 75 ? .red : .secondary)
+                .monospacedDigit()
+        case .mediaBuses:
+            Text(Formatters.rateBytes(store.mediaBuses.totalMediaBytesPerSec + store.mediaBuses.totalDisplayBytesPerSec))
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
         case .disk:
             Text(Formatters.rateBytes(store.disk.readBytesPerSec + store.disk.writeBytesPerSec))
                 .font(.system(size: 9))
@@ -165,6 +181,11 @@ struct ContentView: View {
                 .monospacedDigit()
         case .network:
             Text(Formatters.rateBytes(store.network.rxBytesPerSec + store.network.txBytesPerSec))
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        case .kernel:
+            Text(Formatters.countRate(store.kernel.totalIRQPerSec))
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -178,14 +199,17 @@ struct ContentView: View {
 
     private func iconColor(for section: SidebarSection) -> Color {
         switch section {
-        case .overview:  return .accentColor
-        case .cpu:       return .blue
-        case .hardware:  return .cyan
-        case .gpuAne:    return .yellow
-        case .memory:    return .purple
-        case .disk:      return .green
-        case .network:   return .orange
-        case .processes: return .indigo
+        case .overview:   return .accentColor
+        case .cpu:        return .blue
+        case .hardware:   return .cyan
+        case .gpuAne:     return .yellow
+        case .memory:     return .purple
+        case .thermals:   return .red
+        case .mediaBuses: return .pink
+        case .disk:       return .green
+        case .network:    return .orange
+        case .kernel:     return .teal
+        case .processes:  return .indigo
         }
     }
 

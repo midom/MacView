@@ -18,6 +18,14 @@ extern "C" {
 #define MV_MAX_BW_CHANNELS 32
 #define MV_MAX_PMU_EVENTS 32
 #define MV_MAX_GPU_PROCS 128
+#define MV_MAX_FANS 8
+#define MV_MAX_TEMP_SENSORS 64
+#define MV_MAX_POWER_RAILS 24
+#define MV_MAX_NVME_SMART 8
+#define MV_MAX_SOCKETS 256
+#define MV_MAX_NET_PROCS 128
+#define MV_MAX_IRQS 64
+#define MV_MAX_CPU_STALL_CLUSTERS 8
 
 // ---------------------------------------------------------------------------
 // 1. System Topology & Hardware Info
@@ -264,6 +272,20 @@ typedef struct {
 } mv_cluster_freq_t;
 
 typedef struct {
+    char name[24];
+    double mcache_stall_pct;
+    double dram_stall_pct;
+    double core_block_slot_pct;
+} mv_cpu_stall_cluster_t;
+
+typedef struct {
+    char name[64];
+    double first_level_rate;
+    double second_level_rate;
+    double handler_cpu_us_per_sec;
+} mv_irq_stat_t;
+
+typedef struct {
     char group[48];
     char subgroup[48];
     char name[64];
@@ -335,6 +357,42 @@ typedef struct {
     double ane_power_throttle_rate;
     bool has_ane_hw_stats;
 
+    // Rootless CPU Cluster Memory/DRAM Stalls (PMP0 MACC0/MACC1/PACC — works without root!)
+    uint32_t cpu_stall_cluster_count;
+    mv_cpu_stall_cluster_t cpu_stall_clusters[MV_MAX_CPU_STALL_CLUSTERS];
+
+    // Media, Video Codecs & Display Pipelines (PMP0 AF/DCS BW & SOC-NI, bytes/sec)
+    double media_avd_bps;
+    double media_ave_bps;
+    double media_prores_bps;
+    double media_msr_bps;
+    double media_scodec_bps;
+    double media_jpeg_bps;
+    double display_int_bps;
+    double display_ext_bps;
+    bool has_media_stats;
+
+    // External Buses: Thunderbolt/USB4, PCIe & NVMe Fabric (PMP0 SOC-NI & Energy Model)
+    double bus_tb_atc0_bps;
+    double bus_tb_atc1_bps;
+    double bus_tb_atc2_bps;
+    double bus_tb_atc3_bps;
+    double bus_pcie_bps;
+    double bus_nvme_ans_bps;
+    double pcie_ports_watts;
+    bool has_bus_stats;
+
+    // Real-Time Audio / IOAudio2 DMA Margins
+    double audio_sample_rate_hz;
+    double audio_input_dma_margin;
+    double audio_output_dma_margin;
+    uint64_t audio_xruns_delta;
+    bool has_audio_stats;
+
+    // Hardware Interrupts (IOReport Interrupt Statistics by index)
+    uint32_t irq_count;
+    mv_irq_stat_t irqs[MV_MAX_IRQS];
+
     // Energy / Power in Watts
     double cpu_watts;
     double gpu_watts;
@@ -369,6 +427,7 @@ typedef enum {
     MV_PMU_MODE_SOURCES = 1,
     MV_PMU_MODE_PIPELINE = 2,
     MV_PMU_MODE_ALL_MUX = 3,
+    MV_PMU_MODE_SME = 4,
 } mv_pmu_mode_t;
 
 typedef struct mv_pmu_ctx mv_pmu_ctx_t;
@@ -452,6 +511,20 @@ typedef struct {
     uint64_t inst_sme;
     bool has_pipeline_group;
 
+    // SME2 Matrix Engine (Group 3) — with its own matched window
+    double sme_duration_sec;
+    uint64_t sme_cycles;
+    uint64_t sme_instructions;
+    uint64_t sme_alu_inst;
+    uint64_t sme_ld_inst;
+    uint64_t sme_st_inst;
+    uint64_t sme_int_uops;
+    uint64_t sme_sm_enables;
+    uint64_t sme_core_wait_cycles;
+    uint64_t sme_ld_blocked;
+    uint64_t sme_xpg_uops;
+    bool has_sme_group;
+
     // Per-core deltas
     mv_pmu_core_delta_t cores[MV_MAX_CORES];
 } mv_pmu_sample_t;
@@ -488,11 +561,141 @@ typedef struct {
     uint64_t pageins;
     uint64_t idle_wakeups;
     uint64_t interrupt_wakeups;
+    int32_t open_fd_count;
+    int32_t mach_port_count;
+    uint64_t billed_system_time_ns;
     bool rusage_valid;
 } mv_process_info_t;
 
 // Returns number of processes written (up to max_count)
 uint32_t mv_sample_processes(mv_process_info_t *out_procs, uint32_t max_count);
+
+// ---------------------------------------------------------------------------
+// 10. Thermals, Fans & Full Power Rails (AppleSMC + IOPM)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t index;
+    double current_rpm;
+    double target_rpm;
+    double min_rpm;
+    double max_rpm;
+} mv_fan_info_t;
+
+typedef struct {
+    char key[8];
+    char label[48];
+    char category[24]; // "CPU / SoC", "GPU", "NAND / SSD", "Memory / VR", "Power", "Board"
+    double celsius;
+} mv_temp_sensor_t;
+
+typedef struct {
+    char key[8];
+    char label[48];
+    double watts;
+} mv_power_rail_t;
+
+typedef struct {
+    bool valid;
+    uint32_t fan_count;
+    mv_fan_info_t fans[MV_MAX_FANS];
+    uint32_t temp_count;
+    mv_temp_sensor_t temps[MV_MAX_TEMP_SENSORS];
+    uint32_t rail_count;
+    mv_power_rail_t rails[MV_MAX_POWER_RAILS];
+    double cpu_max_temp_c;
+    double gpu_max_temp_c;
+    double nand_max_temp_c;
+    double board_avg_temp_c;
+    int32_t cpu_speed_limit_pct; // IOPMCopyCPUPowerStatus (100 = nominal)
+    int32_t cpu_scheduler_limit_pct;
+} mv_smc_telemetry_t;
+
+bool mv_sample_smc_telemetry(mv_smc_telemetry_t *out_smc);
+
+// ---------------------------------------------------------------------------
+// 11. NVMe SSD SMART Health & Wear
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char device_name[64];
+    double temperature_c;
+    uint32_t available_spare_pct;
+    uint32_t available_spare_threshold_pct;
+    uint32_t percentage_used;
+    uint64_t bytes_read_lifetime;
+    uint64_t bytes_written_lifetime;
+    uint64_t host_read_commands;
+    uint64_t host_write_commands;
+    uint64_t power_cycles;
+    uint64_t power_on_hours;
+    uint64_t unsafe_shutdowns;
+    uint64_t media_errors;
+    uint8_t critical_warning;
+    bool valid;
+} mv_nvme_smart_t;
+
+uint32_t mv_sample_nvme_smart(mv_nvme_smart_t *out_smart, uint32_t max_count);
+
+// ---------------------------------------------------------------------------
+// 12. Wi-Fi PHY Radio, Per-Process Network & Active Sockets
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    bool connected;
+    char interface_name[32];
+    char ssid[64];
+    char security[32];
+    int32_t rssi_dbm;
+    int32_t noise_dbm;
+    int32_t snr_db;
+    double tx_rate_mbps;
+    int32_t channel;
+    char band[16];       // "2.4 GHz", "5 GHz", "6 GHz"
+    int32_t channel_width_mhz;
+} mv_wifi_status_t;
+
+typedef struct {
+    int32_t pid;
+    char name[64];
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    uint64_t rx_packets;
+    uint64_t tx_packets;
+} mv_net_proc_t;
+
+typedef struct {
+    int32_t pid;
+    char process_name[64];
+    char proto[8];       // "TCP", "TCP6", "UDP", "UDP6"
+    char state[20];      // "ESTABLISHED", "LISTEN", "TIME_WAIT", etc.
+    char local_addr[64];
+    uint16_t local_port;
+    char remote_addr[64];
+    uint16_t remote_port;
+} mv_socket_info_t;
+
+bool mv_sample_wifi(mv_wifi_status_t *out_wifi);
+typedef struct mv_nstat_ctx mv_nstat_ctx_t;
+mv_nstat_ctx_t *mv_nstat_create(void);
+void mv_nstat_destroy(mv_nstat_ctx_t *ctx);
+uint32_t mv_nstat_sample(mv_nstat_ctx_t *ctx, mv_net_proc_t *out_procs, uint32_t max_count);
+uint32_t mv_sample_sockets(mv_socket_info_t *out_sockets, uint32_t max_count);
+
+// ---------------------------------------------------------------------------
+// 13. Kernel Scheduler, Syscalls & Context Switches
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    bool valid;
+    uint64_t context_switches;
+    uint64_t mach_syscalls;
+    uint64_t unix_syscalls;
+    uint64_t page_faults;
+    uint32_t runnable_threads;
+} mv_kernel_activity_t;
+
+bool mv_sample_kernel_activity(mv_kernel_activity_t *out_kern);
 
 #ifdef __cplusplus
 }
