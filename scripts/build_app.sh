@@ -11,9 +11,9 @@ RES_DIR="$CONTENTS/Resources"
 echo "==> Building MacView and MacViewPMUHelper (release)..."
 cd "$ROOT_DIR"
 BUILD_FLAGS=(${SWIFT_BUILD_FLAGS:-})
-swift build -c release "${BUILD_FLAGS[@]}"
+swift build -c release ${BUILD_FLAGS[@]+"${BUILD_FLAGS[@]}"}
 
-BIN_DIR="$(swift build -c release "${BUILD_FLAGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build -c release ${BUILD_FLAGS[@]+"${BUILD_FLAGS[@]}"} --show-bin-path)"
 
 echo "==> Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
@@ -38,9 +38,9 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.macview.monitor</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.0</string>
+    <string>1.4.1</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

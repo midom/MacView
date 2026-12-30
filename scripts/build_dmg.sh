@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_BUNDLE="$ROOT_DIR/build/MacView.app"
-VERSION="${1:-1.4.0}"
+VERSION="${1:-1.4.1}"
 OUT_DMG="${2:-/tmp/MacView-${VERSION}-arm64.dmg}"
 
 if [ ! -d "$APP_BUNDLE" ]; then
